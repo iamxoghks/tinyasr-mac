@@ -9,7 +9,12 @@ use anyhow::{Context, Result, ensure};
 use flate2::{Compression, write::GzEncoder};
 use half::f16;
 use mlx_rs::{Array, Device, transforms::eval, with_device};
-use std::{collections::HashMap, fs::File, io::Write, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::Write,
+    path::Path,
+};
 
 /// MLX's safetensors Load primitive only implements CPU evaluation. Use the
 /// CPU stream for file I/O even when the surrounding graph targets Metal.
@@ -67,6 +72,16 @@ pub fn save_checkpoint(w: &Weights, path: &Path, extra: &str) -> Result<()> {
     Ok(())
 }
 
+/// Derive the simulation directly from the pinned TZF table, including the
+/// nonuniform group widths. A missing entry means an unquantized tensor.
+#[derive(Copy, Clone)]
+pub struct Quantizer {
+    pub bits: usize,
+    pub group: usize,
+}
+
+type Scheme = BTreeMap<String, Quantizer>;
+
 struct Layout<'a> {
     bytes: &'a mut [u8],
     cursor: usize,
@@ -91,7 +106,28 @@ impl Layout<'_> {
         self.cursor = self.cursor.next_multiple_of(4);
     }
 
-    fn tensor(&mut self, w: &Weights, scope: Scope) -> Result<usize> {
+    fn tensors(&mut self, w: &Weights, scope: Option<Scope>) -> Result<(usize, Scheme)> {
+        ensure!(self.bytes(4)? == b"TZF7", "expected TZF7");
+        for _ in 0..self.u32()? {
+            self.string()?;
+            self.u32()?;
+        }
+        for _ in 0..self.u32()? {
+            self.string()?;
+            self.string()?;
+        }
+        let count = self.u32()?;
+        ensure!(count == 570, "unexpected TZF tensor count");
+        let mut changed = 0;
+        let mut scheme = Scheme::new();
+        for _ in 0..count {
+            changed += self.tensor(w, scope, &mut scheme)?;
+        }
+        ensure!(self.u32()? == VOCAB, "invalid TZF vocabulary");
+        Ok((changed, scheme))
+    }
+
+    fn tensor(&mut self, w: &Weights, scope: Option<Scope>, scheme: &mut Scheme) -> Result<usize> {
         let name = self.string()?;
         let kind = self.u8()?;
         let rank = self.u8()?;
@@ -102,7 +138,7 @@ impl Layout<'_> {
         let matches = p.shape() == dims || (p.shape().is_empty() && dims == [1]);
         ensure!(matches && kind <= 1, "incorrect tensor layout {name}");
         let size = p.size();
-        let selected = scope.trains(&name);
+        let selected = scope.is_some_and(|s| s.trains(&name));
         let mut changes = 0;
         if kind == 0 {
             self.align();
@@ -132,9 +168,14 @@ impl Layout<'_> {
                     && group > 0
                     && group.is_multiple_of(2)
                     && rank == 2
+                    && (dims[1] as usize).is_multiple_of(group)
                     && size.is_multiple_of(group)
                     && scale_type == 1,
                 "invalid quantizer"
+            );
+            ensure!(
+                scheme.insert(name, Quantizer { bits, group }).is_none(),
+                "duplicate quantizer"
             );
             self.align();
             let n = size * bits / 8;
@@ -158,6 +199,49 @@ impl Layout<'_> {
             }
         }
         Ok(usize::from(changes > 0))
+    }
+}
+
+pub fn quantizers(w: &Weights) -> Result<Scheme> {
+    let mut bytes = assets::inflated(Path::new(assets::TZF), assets::TZF_HASH, 64 << 20)?;
+    let mut layout = Layout {
+        bytes: &mut bytes,
+        cursor: 0,
+    };
+    let (_, scheme) = layout.tensors(w, None)?;
+    ensure!(scheme.len() == 166, "unexpected Korean quantization scheme");
+    Ok(scheme)
+}
+
+impl Quantizer {
+    /// Reuse the exact exporter for rounding, clipping and f16 scale storage.
+    /// Evaluation here is detached: the trainer explicitly supplies the STE.
+    pub fn simulate(self, param: &Array) -> Result<Array> {
+        let packed = param.contiguous()?;
+        let values = packed.try_as_slice::<f32>()?;
+        ensure!(
+            matches!(self.bits, 4 | 8)
+                && self.group > 0
+                && self.group.is_multiple_of(2)
+                && values.len().is_multiple_of(self.group),
+            "invalid simulated quantization group"
+        );
+        let (codes, scales) = quantize(values, self.bits, self.group)?;
+        let mut out = Vec::with_capacity(values.len());
+        let stride = self.group * self.bits / 8;
+        for (q, s) in codes.chunks_exact(stride).zip(scales.chunks_exact(2)) {
+            let scale = f16::from_le_bytes([s[0], s[1]]).to_f32();
+            if self.bits == 4 {
+                for &v in q {
+                    out.push((f32::from(v & 15) - 8.) * scale);
+                    out.push((f32::from(v >> 4) - 8.) * scale);
+                }
+            } else {
+                out.extend(q.iter().map(|&v| (v as i8) as f32 * scale));
+            }
+        }
+        ensure!(out.len() == values.len(), "incomplete simulated weights");
+        Ok(Array::from_slice(&out, param.shape()))
     }
 }
 
@@ -192,22 +276,7 @@ pub fn pack(w: &Weights, scope: Scope, tok: &crate::tokens::Korean) -> Result<(V
         bytes: &mut bytes,
         cursor: 0,
     };
-    ensure!(layout.bytes(4)? == b"TZF7", "expected TZF7");
-    for _ in 0..layout.u32()? {
-        layout.string()?;
-        layout.u32()?;
-    }
-    for _ in 0..layout.u32()? {
-        layout.string()?;
-        layout.string()?;
-    }
-    let count = layout.u32()?;
-    ensure!(count == 570, "unexpected TZF tensor count");
-    let mut changed = 0;
-    for _ in 0..count {
-        changed += layout.tensor(w, scope)?;
-    }
-    ensure!(layout.u32()? == VOCAB, "invalid TZF vocabulary");
+    let (changed, _) = layout.tensors(w, Some(scope))?;
     let start = layout.cursor;
     for (i, piece) in tok.pieces.iter().enumerate() {
         let original = layout.string()?;
@@ -246,6 +315,20 @@ pub fn write_gzip(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn simulated_values_use_signed_codes_group_boundaries_and_stored_scales() -> Result<()> {
+        let p = Array::from_slice(&[-7., 7., 0.5, 1.5, -14., 14., 3., 1.], &[2, 4]);
+        let q4 = Quantizer { bits: 4, group: 4 }.simulate(&p)?;
+        assert_eq!(
+            q4.try_as_slice::<f32>()?,
+            &[-7., 7., 0., 2., -14., 14., 4., 0.]
+        );
+        let p = Array::from_slice(&[1., -1., 0., 0.], &[2, 2]);
+        let q8 = Quantizer { bits: 8, group: 2 }.simulate(&p)?;
+        let hi = f16::from_f32(1. / 127.).to_f32() * 127.;
+        assert_eq!(q8.try_as_slice::<f32>()?, &[hi, -hi, 0., 0.]);
+        Ok(())
+    }
     #[test]
     fn packed_order_scaling_ties_and_all_zero() {
         let (q, s) = quantize(&[-7., 7., 0.5, 1.5, 0., 0., 0., 0.], 4, 4).unwrap();

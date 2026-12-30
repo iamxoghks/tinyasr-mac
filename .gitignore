@@ -27,3 +27,11 @@ __pycache__/
 *.mp4
 *.srt
 *.vtt
+
+# Local phrase lists and review sidecars. Keep personal inputs outside Git.
+*.txt
+*.hotwords
+*.terms
+*.csv
+*.tsv
+*.jsonl.*

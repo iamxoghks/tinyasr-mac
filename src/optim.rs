@@ -24,8 +24,8 @@ pub fn accumulate(batch: &mut Weights, grad: Weights) -> Result<()> {
 #[derive(Default)]
 pub struct Adam {
     pub steps: usize,
-    first: Weights,
-    second: Weights,
+    pub(crate) first: Weights,
+    pub(crate) second: Weights,
 }
 
 impl Adam {

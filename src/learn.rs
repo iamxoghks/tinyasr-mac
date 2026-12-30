@@ -10,7 +10,7 @@ use crate::{
     model::{self, Stack, Weights},
     tdt,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use mlx_rs::{
     Array,
@@ -103,14 +103,74 @@ pub fn features(cut: &Cut) -> Result<Array> {
 }
 
 pub struct Forward {
-    pub features: Array,
     pub encoder: Array,
     pub decoder: Array,
-    pub enc_proj: Array,
-    pub dec_proj: Array,
+    enc_proj: Array,
+    dec_proj: Array,
+    trace: Option<EncoderTrace>,
+}
+
+struct EncoderTrace {
+    features: Array,
     history: Vec<Array>,
     stacks: Vec<Stack>,
     length: i32,
+}
+
+/// The cache is owned by a single run and a single encoder (including QAT mode).
+/// Admission stops at the byte cap. There is no cache file or cross-run reuse.
+pub struct EncoderCache {
+    values: std::collections::HashMap<String, Array>,
+    stats: CacheStats,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct CacheStats {
+    pub limit_bytes: usize,
+    pub used_bytes: usize,
+    pub hits: usize,
+    pub misses: usize,
+}
+
+impl EncoderCache {
+    pub fn finish(self) -> CacheStats {
+        self.stats
+    }
+
+    pub fn new(scope: Scope, mib: usize) -> Result<Self> {
+        ensure!(mib <= 512, "use --cache-mib 0..512");
+        let limit_bytes = if matches!(scope, Scope::Joiner | Scope::Decoder) {
+            mib << 20
+        } else {
+            0
+        };
+        Ok(Self {
+            values: Default::default(),
+            stats: CacheStats {
+                limit_bytes,
+                ..Default::default()
+            },
+        })
+    }
+
+    pub fn forward(&mut self, w: &Weights, cut: &Cut) -> Result<Forward> {
+        if let Some(encoded) = self.values.get(&cut.pcm_hash) {
+            // Re-read the WAV and verify the PCM even on a hit.
+            cut.samples()?;
+            self.stats.hits += 1;
+            return Forward::from_encoder(w, encoded.clone(), &cut.tokens, None);
+        }
+        let pass = Forward::new(w, features(cut)?, &cut.tokens)?;
+        self.stats.misses += 1;
+        let bytes = pass.encoder.size() * pass.encoder.item_size();
+        if bytes <= self.stats.limit_bytes - self.stats.used_bytes {
+            pass.encoder.eval()?;
+            self.values
+                .insert(cut.pcm_hash.clone(), pass.encoder.clone());
+            self.stats.used_bytes += bytes;
+        }
+        Ok(pass)
+    }
 }
 
 impl Forward {
@@ -131,19 +191,35 @@ impl Forward {
         }
         let encoder = model::output(w, &hidden, length)?;
         history.push(hidden);
+        Self::from_encoder(
+            w,
+            encoder,
+            labels,
+            Some(EncoderTrace {
+                features,
+                history,
+                stacks,
+                length,
+            }),
+        )
+    }
+
+    fn from_encoder(
+        w: &Weights,
+        encoder: Array,
+        labels: &[i32],
+        trace: Option<EncoderTrace>,
+    ) -> Result<Self> {
         let decoder = model::decoder(w, labels)?;
         let enc_proj = model::linear(w, "joiner.encoder_proj", &encoder)?;
         let dec_proj = model::linear(w, "joiner.decoder_proj", &decoder)?;
         eval([&enc_proj, &dec_proj])?;
         Ok(Self {
-            features,
             encoder,
             decoder,
             enc_proj,
             dec_proj,
-            history,
-            stacks,
-            length,
+            trace,
         })
     }
 
@@ -189,21 +265,25 @@ impl Forward {
             )?;
         }
         if scope == Scope::Full || scope == Scope::Last {
+            let trace = self
+                .trace
+                .as_ref()
+                .context("cannot backpropagate into a cached encoder")?;
             let mut delta = backward(
                 w,
-                &self.history[4..],
+                &trace.history[4..],
                 |s| s.starts_with("encoder.out_norm."),
-                |p, v| model::output(p, &v[0], self.length),
+                |p, v| model::output(p, &v[0], trace.length),
                 &enc_grad[0],
                 &mut grad,
             )?;
-            for stack in self.stacks.iter().rev() {
+            for stack in trace.stacks.iter().rev() {
                 if scope == Scope::Last && stack.number != 3 {
                     break;
                 }
                 delta = backward(
                     w,
-                    std::slice::from_ref(&self.history[stack.number]),
+                    std::slice::from_ref(&trace.history[stack.number]),
                     |s| stack.contains(s),
                     |p, v| stack.forward(p, &v[0]),
                     &delta[0],
@@ -213,7 +293,7 @@ impl Forward {
             if scope == Scope::Full {
                 backward(
                     w,
-                    std::slice::from_ref(&self.features),
+                    std::slice::from_ref(&trace.features),
                     |s| s.starts_with("encoder_embed.") || s == "lang_embed.weight",
                     |p, v| model::embed(p, &v[0]),
                     &delta[0],
@@ -275,7 +355,7 @@ fn joint_loss(
         );
         grid.extend_from_slice(rows);
     }
-    let a = tdt::align(&grid, t, u - 1, tdt::SIGMA)?;
+    let a = tdt::align(&grid, t, u - 1, tdt::SIGMA, training)?;
     if !training {
         return Ok((a.nll, enc.clone(), dec.clone()));
     }
@@ -305,6 +385,23 @@ fn joint_loss(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_frozen_encoder_scopes_admit_cached_values() {
+        for scope in [Scope::Full, Scope::Last] {
+            assert_eq!(
+                EncoderCache::new(scope, 32).unwrap().finish().limit_bytes,
+                0
+            );
+        }
+        for scope in [Scope::Joiner, Scope::Decoder] {
+            assert_eq!(
+                EncoderCache::new(scope, 32).unwrap().finish().limit_bytes,
+                32 << 20
+            );
+            assert_eq!(EncoderCache::new(scope, 0).unwrap().finish().limit_bytes, 0);
+        }
+        assert!(EncoderCache::new(Scope::Decoder, 513).is_err());
+    }
     #[test]
     fn strips_agree_and_gradients_include_softmax_and_both_projections() {
         let make = |s: &[i32], offset: i32| {

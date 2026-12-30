@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use hound::{SampleFormat, WavReader};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     collections::HashSet,
     fs::File,
@@ -21,8 +21,11 @@ pub const MAX_SECONDS: usize = 15;
 struct Row {
     audio: PathBuf,
     text: String,
-    /// Machine-drafted rows must be reviewed before any use as a reference.
+    /// Omitted is allowed for manual references. An explicit null is never a review.
+    #[serde(default, deserialize_with = "present_review")]
     reviewed: Option<bool>,
+    #[serde(default)]
+    origin: Origin,
     id: Option<String>,
     #[serde(default)]
     start: f64,
@@ -32,13 +35,53 @@ struct Row {
     sha256: Option<String>,
 }
 
+#[derive(Deserialize, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Origin {
+    #[default]
+    Manual,
+    Draft,
+}
+
+fn present_review<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
+fn identifier(value: &str) -> String {
+    value.trim().nfc().collect()
+}
+
+impl Row {
+    // v0.1 wrote a group-based ID, WAV hash and duration, but no explicit origin.
+    fn legacy_draft(&self) -> bool {
+        let (Some(id), Some(group)) = (&self.id, &self.group) else {
+            return false;
+        };
+        self.sha256.is_some()
+            && self.duration.is_some()
+            && identifier(id)
+                .strip_prefix(&identifier(group))
+                .and_then(|s| s.strip_prefix("-retry-").or_else(|| s.strip_prefix('-')))
+                .is_some_and(|s| s.len() >= 5 && s.bytes().all(|c| c.is_ascii_digit()))
+    }
+
+    fn check_review(&self) -> Result<()> {
+        let draft = self.origin == Origin::Draft || self.legacy_draft();
+        ensure!(
+            self.reviewed == Some(true) || (!draft && self.reviewed.is_none()),
+            "unreviewed draft: listen to the cut, check text and timing, then set reviewed to true"
+        );
+        Ok(())
+    }
+}
+
 pub struct Cut {
     audio: PathBuf,
     offset: u32,
     count: usize,
     pub text: String,
     pub tokens: Vec<i32>,
-    pcm_hash: String,
+    pub(crate) pcm_hash: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -181,13 +224,11 @@ impl Dataset {
             }
             let mut add = || -> Result<()> {
                 let row: Row = serde_json::from_str(&line)?;
-                ensure!(
-                    row.reviewed != Some(false),
-                    "unreviewed draft: listen to the cut, check text and timing, then set reviewed to true"
-                );
+                row.check_review()?;
                 if let Some(id) = row.id {
+                    let id = identifier(&id);
                     ensure!(
-                        !id.trim().is_empty() && names.insert(id),
+                        !id.is_empty() && names.insert(id),
                         "missing or duplicate id"
                     );
                 }
@@ -229,8 +270,14 @@ impl Dataset {
                     ensure!(digest == &expected, "WAV checksum mismatch");
                 }
                 if let Some(group) = row.group {
-                    ensure!(!group.trim().is_empty(), "empty group");
-                    ids.source.push(sha256(group.trim().as_bytes()));
+                    let group = identifier(&group);
+                    ensure!(!group.is_empty(), "empty group");
+                    ids.source.push(sha256(group.as_bytes()));
+                    // Also match v0.1 reports that stored decomposed macOS input.
+                    let decomposed: String = group.nfd().collect();
+                    if decomposed != group {
+                        ids.source.push(sha256(decomposed.as_bytes()));
+                    }
                 }
                 ids.source.push(digest.clone());
                 ids.text.push(sha256(norm.as_bytes()));
@@ -267,6 +314,34 @@ impl Dataset {
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn draft_review_is_explicit_including_v01_rows() {
+        let check = |fields: serde_json::Value| {
+            let mut row = serde_json::json!({"text":"예시","audio":"clip.wav"});
+            row.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            serde_json::from_value::<Row>(row).is_ok_and(|r| r.check_review().is_ok())
+        };
+        assert!(check(serde_json::json!({})));
+        assert!(!check(serde_json::json!({"reviewed":null})));
+        assert!(!check(serde_json::json!({"origin":"draft"})));
+        assert!(!check(
+            serde_json::json!({"origin":"draft","reviewed":false})
+        ));
+        assert!(check(serde_json::json!({"origin":"draft","reviewed":true})));
+        for id in ["session-00001", "session-retry-00022"] {
+            assert!(!check(
+                serde_json::json!({"group":"session","id":id,"duration":1,"sha256":"hash"})
+            ));
+        }
+    }
+
+    #[test]
+    fn group_and_id_use_the_same_unicode_form() {
+        assert_eq!(identifier(" 한글 "), identifier("한글"));
+    }
+
     #[test]
     fn cut_limits_and_rechecking_source() {
         let d = tempfile::tempdir().unwrap();

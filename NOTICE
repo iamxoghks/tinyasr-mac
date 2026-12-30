@@ -29,7 +29,10 @@ Wei Kang, Mingshuang Luo, Zengwei Yao, Daniel Povey)
 The port changes the model computations to Rust and MLX, uses a Rust
 log-domain TDT lattice and tiled gradient computation, and implements
 a single-process Adam trainer, optional unused Korean token assignments,
-and TZF7 export. The upstream Python files are not bundled.
+and TZF7 export. Version 0.2 adds run-local encoder reuse, optional
+weight-only quantization-aware training using the deployment layout,
+Korean syllable initialization, resumable Adam state and local inference
+options. The upstream Python files are not bundled.
 
 The separate upstream Rust engine and its filterbank are fetched at setup.
 https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84

@@ -2,12 +2,17 @@
 use crate::{
     assets::{self, hash_file, write_new},
     data::{self, MAX_SECONDS, RATE},
-    evaluate, train,
+    evaluate,
+    hotwords::Hotwords,
+    train,
 };
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use std::path::{Path, PathBuf};
-use tinyasr::{Transcription, Word};
+use tinyasr::Word;
+use unicode_normalization::UnicodeNormalization;
+
+mod pauses;
 
 #[derive(Args)]
 pub struct Options {
@@ -23,6 +28,12 @@ pub struct Options {
     /// Use a completed candidate instead of the original ko pack
     #[arg(long)]
     run: Option<String>,
+    /// Local UTF-8 file of up to 64 phrases, one per line
+    #[arg(long, value_name = "FILE")]
+    hotwords: Option<PathBuf>,
+    /// Write separate suggestions for uncovered speech, without changing the draft
+    #[arg(long, value_name = "JSONL")]
+    pause_review: Option<PathBuf>,
 }
 
 struct Span {
@@ -114,6 +125,7 @@ fn gaps(clips: &[Span], total: usize) -> Vec<(usize, usize)> {
 fn retry_gaps(
     audio: &Path,
     model: &tinyasr::Models,
+    hints: &Hotwords,
     clips: &mut Vec<Span>,
     total: usize,
 ) -> Result<()> {
@@ -122,8 +134,7 @@ fn retry_gaps(
         if !pcm.iter().any(|v| v.abs() > 1e-5) {
             continue;
         }
-        let mut tx =
-            Transcription::new(model, "ko", tinyasr::DEFAULT_BEAM).map_err(anyhow::Error::msg)?;
+        let mut tx = hints.stream(model)?;
         tx.push(&pcm);
         tx.finish();
         let words: Vec<_> = tx.flatten().collect();
@@ -151,8 +162,27 @@ fn retry_gaps(
     Ok(())
 }
 
+fn destination(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.extension().is_some_and(|e| e == "jsonl") && !path.exists() && !path.is_symlink(),
+        "choose a new .jsonl output"
+    );
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    ensure!(parent.is_dir(), "output directory not found");
+    Ok(parent.join(path.file_name().context("expected an output file")?))
+}
+
+fn cut_id(group: &str, i: usize, clip: &Span) -> String {
+    let mark = if clip.retry { "-retry" } else { "" };
+    format!("{group}{mark}-{:05}", i + 1)
+}
+
 pub fn draft(opt: &Options) -> Result<()> {
-    let group = opt.group.trim();
+    let group: String = opt.group.trim().nfc().collect();
     ensure!(!group.is_empty(), "empty group");
     let audio = opt.audio.canonicalize()?;
     ensure!(
@@ -162,19 +192,11 @@ pub fn draft(opt: &Options) -> Result<()> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("wav")),
         "expected a local WAV file"
     );
-    ensure!(
-        opt.out.extension().is_some_and(|e| e == "jsonl")
-            && !opt.out.exists()
-            && !opt.out.is_symlink(),
-        "choose a new .jsonl output"
-    );
-    let parent = opt
-        .out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()?;
-    ensure!(parent.is_dir(), "output directory not found");
+    let out = destination(&opt.out)?;
+    let sidecar = opt.pause_review.as_deref().map(destination).transpose()?;
+    ensure!(sidecar.as_ref() != Some(&out), "use distinct output files");
+    let parent = out.parent().context("missing output parent")?;
+    let hints = Hotwords::load(opt.hotwords.as_deref())?;
     let source = audio
         .strip_prefix(parent)
         .unwrap_or(&audio)
@@ -185,10 +207,13 @@ pub fn draft(opt: &Options) -> Result<()> {
         Some(run) => train::candidate(run)?,
         None => evaluate::load_asr(Path::new(assets::TZF), assets::TZF_HASH)?,
     };
-    let mut tx =
-        Transcription::new(&model, "ko", tinyasr::DEFAULT_BEAM).map_err(anyhow::Error::msg)?;
+    let mut tx = hints.stream(&model)?;
+    let mut review = sidecar.as_ref().map(|_| pauses::Scan::new()).transpose()?;
     let mut words = Vec::new();
     let total = data::stream_wav(&audio, |pcm| {
+        if let Some(scan) = &mut review {
+            scan.push(pcm);
+        }
         tx.push(pcm);
         words.extend(tx.by_ref().flatten());
     })?;
@@ -199,15 +224,16 @@ pub fn draft(opt: &Options) -> Result<()> {
     } else {
         segments(&words, total)?
     };
-    retry_gaps(&audio, &model, &mut clips, total)?;
+    let windows = review.map(|s| s.windows(&clips, total)).unwrap_or_default();
+    retry_gaps(&audio, &model, &hints, &mut clips, total)?;
+    let suggestions = pauses::alternatives(&windows, &audio, &model, &hints, &clips, &group)?;
     assets::verify(&audio, &digest)?;
     let mut bytes = Vec::new();
     for (i, clip) in clips.iter().enumerate() {
-        let mark = if clip.retry { "-retry" } else { "" };
         serde_json::to_writer(
             &mut bytes,
             &serde_json::json!({
-                "id":format!("{group}{mark}-{:05}",i + 1), "group":group,
+                "id":cut_id(&group, i, clip), "group":group, "origin":"draft",
                 "audio":source, "sha256":digest, "reviewed":false,
                 "start":clip.start as f64 / RATE as f64,
                 "duration":(clip.end - clip.start) as f64 / RATE as f64,
@@ -216,7 +242,11 @@ pub fn draft(opt: &Options) -> Result<()> {
         )?;
         bytes.push(b'\n');
     }
-    write_new(&opt.out, &bytes)?;
+    write_new(&out, &bytes)?;
+    if let Some(path) = sidecar {
+        write_new(&path, &suggestions)?;
+        eprintln!("{} speech windows for separate review.", windows.len());
+    }
     eprintln!(
         "{} draft cuts from {:.2}s. Check wording and boundaries before setting reviewed to true.",
         clips.len(),

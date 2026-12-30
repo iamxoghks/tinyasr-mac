@@ -143,6 +143,7 @@ fn untrained_repack_is_identical() -> Result<()> {
 fn extra_syllable_updates_embedding_and_loads_in_official_engine() -> Result<()> {
     use crate::assets;
     use crate::optim::Adam;
+    use crate::syllable::Init;
     use std::path::Path;
     use tinyasr::{Files, Models};
     let _guard = Guard::acquire(true)?;
@@ -151,6 +152,21 @@ fn extra_syllable_updates_embedding_and_loads_in_official_engine() -> Result<()>
     let mut w = export::load()?;
     let tok = Korean::load()?.with_syllables("윷")?;
     let ids = tok.encode("윷판")?;
+    let original = w.clone();
+    Init::Reserved.apply(&mut w, &tok)?;
+    Init::Neighbors.apply(&mut w, &tok)?;
+    for (name, width) in [
+        ("decoder.embedding.weight", 512),
+        ("joiner.output_linear.weight", 512),
+        ("joiner.output_linear.bias", 1),
+    ] {
+        let x = original[name].try_as_slice::<f32>()?;
+        let y = w[name].try_as_slice::<f32>()?;
+        ensure!(x[..23 * width] == y[..23 * width] && x[24 * width..] == y[24 * width..]);
+        ensure!(x[23 * width..24 * width] != y[23 * width..24 * width]);
+        ensure!(y.iter().all(|v| v.is_finite()));
+    }
+    drop(original);
     let features = Array::from_slice(
         &(0..(80 * 65))
             .map(|i| (i % 19) as f32 - 12.)

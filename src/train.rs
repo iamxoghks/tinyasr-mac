@@ -3,16 +3,20 @@
 // See NOTICE for upstream source and original copyright notices.
 use crate::{
     assets::{self, hash_file, write_new},
+    checkpoint,
     data::{Dataset, Fingerprints},
     evaluate::{self, Comparison},
     export,
     guard::Guard,
-    learn::{Forward, Scope, features},
+    hotwords::Hotwords,
+    learn::{CacheStats, EncoderCache, Scope},
     model::Weights,
     optim::{Adam, accumulate},
+    qat::Qat,
+    syllable::Init,
     tokens::Korean,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Args;
 use mlx_rs::memory;
 use serde::{Deserialize, Serialize};
@@ -52,6 +56,24 @@ pub struct Options {
     pub lr: f32,
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
+    /// In-memory frozen encoder cache, 0 to disable (joiner/decoder only, max 512)
+    #[arg(long, default_value_t = 128)]
+    pub cache_mib: usize,
+    /// Simulate the deployed INT4/INT8 weights during training with FP32 Adam
+    #[arg(long)]
+    pub qat: bool,
+    /// Initial values for newly assigned syllables, if any
+    #[arg(long, value_enum, default_value = "neighbors")]
+    pub syllable_init: Init,
+    /// Keep the latest optimizer checkpoint every N steps and on completion (0 disables)
+    #[arg(long, default_value_t = 100, value_name = "N")]
+    pub save_every: usize,
+    /// Read a checkpoint from a previous run. Set --run to a fresh name
+    #[arg(long, value_name = "SOURCE_RUN")]
+    pub resume: Option<String>,
+    /// Pause at this absolute optimizer step and save, without final evaluation
+    #[arg(long, value_name = "STEP")]
+    pub stop_after: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,6 +98,16 @@ struct Report {
     trainable: usize,
     steps: usize,
     train_time_s: f64,
+    #[serde(default)]
+    encoder_cache: CacheStats,
+    #[serde(default)]
+    qat_tensors: usize,
+    #[serde(default)]
+    syllable_init: Option<Init>,
+    #[serde(default)]
+    resumed_from_step: usize,
+    #[serde(default)]
+    save_every: usize,
     before: Scores,
     after: Scores,
     validation: Comparison,
@@ -110,12 +142,17 @@ pub fn check(input: &Inputs) -> Result<(Dataset, Dataset, Korean)> {
     Ok((train, valid, tok))
 }
 
-fn scores(w: &Weights, train: &Dataset, valid: &Dataset) -> Result<Scores> {
-    let loss = |set: &Dataset| -> Result<f64> {
+fn scores(
+    w: &Weights,
+    train: &Dataset,
+    valid: &Dataset,
+    cache: &mut EncoderCache,
+) -> Result<Scores> {
+    let mut loss = |set: &Dataset| -> Result<f64> {
         let mut total = 0.;
         let mut tokens = 0;
         for cut in &set.cuts {
-            let f = Forward::new(w, features(cut)?, &cut.tokens)?;
+            let f = cache.forward(w, cut)?;
             total += f.objective(w, &cut.tokens, None)?.0;
             tokens += cut.tokens.len();
         }
@@ -137,35 +174,81 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
         tok.extra.is_empty() || opt.scope != Scope::Joiner,
         "new syllables also need the decoder embedding, choose decoder, last or full"
     );
-    let dir = assets::new_run(&opt.run)?;
+    let mut cache = EncoderCache::new(opt.scope, opt.cache_mib)?;
+    let per_epoch = train.cuts.len().div_ceil(opt.batch);
+    let target = per_epoch
+        .checked_mul(opt.epochs)
+        .context("too many training steps")?;
+    let extra_syllables: String = tok.extra.iter().collect();
+    let syllable_init = (!tok.extra.is_empty()).then_some(opt.syllable_init);
+    let signature = checkpoint::signature((
+        device,
+        opt.scope,
+        opt.batch,
+        opt.lr.to_bits(),
+        opt.seed,
+        opt.qat,
+        &extra_syllables,
+        syllable_init,
+        &train.manifest_hash,
+        &train.ids,
+        &valid.manifest_hash,
+        &valid.ids,
+    ))?;
     let mut w = export::load()?;
+    let mut adam = if let Some(source) = &opt.resume {
+        checkpoint::load(&assets::run_path(source)?, &signature, opt.scope, &mut w)?
+    } else {
+        opt.syllable_init.apply(&mut w, &tok)?;
+        Adam::default()
+    };
+    let resumed_from_step = adam.steps;
+    ensure!(
+        resumed_from_step <= target,
+        "checkpoint exceeds --epochs (total target)"
+    );
+    if let Some(stop) = opt.stop_after {
+        ensure!(
+            stop > resumed_from_step && stop < target,
+            "choose a stop step after the checkpoint and before the final step"
+        );
+    }
+    let dir = assets::new_run(&opt.run)?;
+    let mut writer = checkpoint::Writer::default();
+    let qat = Qat::new(opt.qat, &w, opt.scope)?;
+    let qat_tensors = qat.count();
     let trainable: usize = w
         .iter()
         .filter(|(name, _)| opt.scope.trains(name))
         .map(|(_, v)| v.size())
         .sum();
     eprintln!("{device} {:?} – {trainable} parameters", opt.scope);
-    let before = scores(&w, &train, &valid)?;
+    let before = scores(qat.view(&w)?.as_ref(), &train, &valid, &mut cache)?;
     eprintln!("initial nll/token {}", serde_json::to_string(&before)?);
-    let now = Instant::now();
-    let mut adam = Adam::default();
+    let mut train_time_s = 0.;
     let mut rng = fastrand::Rng::with_seed(opt.seed);
     let mut order: Vec<_> = (0..train.cuts.len()).collect();
     for epoch in 1..=opt.epochs {
+        // Replay only the shuffles of previous epochs, never their Adam updates.
         rng.shuffle(&mut order);
-        for batch in order.chunks(opt.batch) {
+        let offset = resumed_from_step.saturating_sub((epoch - 1) * per_epoch);
+        for batch in order.chunks(opt.batch).skip(offset) {
+            let now = Instant::now();
+            let view = qat.view(&w)?;
             let mut batch_grad = Weights::new();
             let mut loss = 0.;
             let mut tokens = 0;
             for &i in batch {
                 let cut = &train.cuts[i];
-                let f = Forward::new(&w, features(cut)?, &cut.tokens)?;
-                let (nll, grad) = f.objective(&w, &cut.tokens, Some(opt.scope))?;
+                let f = cache.forward(&view, cut)?;
+                let (nll, grad) = f.objective(&view, &cut.tokens, Some(opt.scope))?;
                 accumulate(&mut batch_grad, grad)?;
                 loss += nll;
                 tokens += cut.tokens.len();
             }
+            drop(view);
             let norm = adam.update(&mut w, batch_grad, tokens, opt.lr)?;
+            train_time_s += now.elapsed().as_secs_f64();
             eprintln!(
                 "epoch {epoch} step {} batch nll/token {:.5} grad_norm {:.5} MLX peak {:.0} MiB",
                 adam.steps,
@@ -173,16 +256,34 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
                 norm,
                 memory::peak_memory()? as f64 / 1048576.
             );
+            let pause = opt.stop_after == Some(adam.steps);
+            if pause
+                || (opt.save_every > 0
+                    && (adam.steps.is_multiple_of(opt.save_every) || adam.steps == target))
+            {
+                guard.before_save()?;
+                writer.save(&dir, &signature, &w, &adam)?;
+                eprintln!("Saved optimizer step {}", adam.steps);
+            }
+            if pause {
+                println!("{}", dir.join("resume.json").display());
+                return Ok(());
+            }
         }
     }
-    let train_time_s = now.elapsed().as_secs_f64();
     let steps = adam.steps;
+    ensure!(steps == target, "incomplete training schedule");
+    if resumed_from_step == target && opt.save_every > 0 {
+        guard.before_save()?;
+        writer.save(&dir, &signature, &w, &adam)?;
+    }
     drop(adam);
-    let after = scores(&w, &train, &valid)?;
+    let after = scores(qat.view(&w)?.as_ref(), &train, &valid, &mut cache)?;
+    drop(qat);
+    let encoder_cache = cache.finish();
     eprintln!("final nll/token {}", serde_json::to_string(&after)?);
     guard.before_save()?;
     let checkpoint = dir.join("model.safetensors");
-    let extra_syllables: String = tok.extra.iter().collect();
     export::save_checkpoint(&w, &checkpoint, &extra_syllables)?;
     write_new(
         &dir.join("tokens.json"),
@@ -198,7 +299,7 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
     drop((w, bytes));
     memory::clear_cache()?;
     let tzf_sha256 = hash_file(&runtime)?;
-    let validation = evaluate::compare(&valid, &runtime, &tzf_sha256, false)?;
+    let validation = evaluate::compare(&valid, &runtime, &tzf_sha256, false, &Hotwords::default())?;
     eprintln!("validation {}", serde_json::to_string(&validation)?);
     let report = Report {
         experiment: format!("ko-zapformer-tdt-unpruned-mlx-{device}"),
@@ -215,6 +316,11 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
         trainable,
         steps,
         train_time_s,
+        encoder_cache,
+        qat_tensors,
+        syllable_init,
+        resumed_from_step,
+        save_every: opt.save_every,
         before,
         after,
         validation,
@@ -250,19 +356,32 @@ pub fn candidate(run: &str) -> Result<tinyasr::Models> {
     evaluate::load_asr(&dir.join("ko.tzf.gz"), &report.tzf_sha256)
 }
 
-pub fn test(run: &str, path: &Path, show_changes: bool) -> Result<()> {
+pub fn test(run: &str, path: &Path, show_changes: bool, hotwords: Option<&Path>) -> Result<()> {
     let (dir, report) = completed(run)?;
     let out = dir.join("test.json");
     ensure!(!out.exists(), "this run already has test results");
     let test = Dataset::open(path, None)?;
     report.train_ids.disjoint(&test.ids)?;
     report.valid_ids.disjoint(&test.ids)?;
-    let result = evaluate::compare(
+    let hints = Hotwords::load(hotwords)?;
+    let raw = evaluate::compare(
         &test,
         &dir.join("ko.tzf.gz"),
         &report.tzf_sha256,
         show_changes,
+        &Hotwords::default(),
     )?;
+    let mut result = serde_json::to_value(raw)?;
+    if hotwords.is_some() {
+        let biased = evaluate::compare(
+            &test,
+            &dir.join("ko.tzf.gz"),
+            &report.tzf_sha256,
+            false,
+            &hints,
+        )?;
+        result["with_hotwords"] = serde_json::to_value(biased)?;
+    }
     write_new(&out, &serde_json::to_vec_pretty(&result)?)?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())

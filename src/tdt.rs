@@ -25,7 +25,13 @@ fn logadd(a: f64, b: f64) -> f64 {
 
 /// State (t,u) is flattened in row-major order. The sole sink follows the last
 /// cell. A final blank can skip several frames but must land exactly at T.
-pub fn align(cells: &[Cell], frames: usize, labels: usize, sigma: f32) -> Result<Alignment> {
+pub fn align(
+    cells: &[Cell],
+    frames: usize,
+    labels: usize,
+    sigma: f32,
+    backward: bool,
+) -> Result<Alignment> {
     let cols = labels
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("label count overflow"))?;
@@ -63,6 +69,12 @@ pub fn align(cells: &[Cell], frames: usize, labels: usize, sigma: f32) -> Result
     }
     let total = alpha[end];
     ensure!(total.is_finite(), "no complete TDT alignment");
+    if !backward {
+        return Ok(Alignment {
+            nll: -total,
+            grad: Vec::new(),
+        });
+    }
     let mut beta = vec![f64::NEG_INFINITY; end + 1];
     beta[end] = 0.;
     let mut grad = vec![[0.; 7]; end];
@@ -92,12 +104,12 @@ mod tests {
 
     #[test]
     fn terminating_blank_and_same_frame_labels() {
-        let a = align(&[[0.; 7]; 3], 1, 2, SIGMA).unwrap();
+        let a = align(&[[0.; 7]; 3], 1, 2, SIGMA, true).unwrap();
         assert!((a.nll - 3. * f64::from(SIGMA)).abs() < 1e-7);
         assert_eq!(a.grad[0], [0., -1., -1., 0., 0., 0., 0.]);
         assert_eq!(a.grad[2], [-1., 0., 0., -1., 0., 0., 0.]);
         // No label. The four-frame input has 8 compositions of positive durations.
-        let a = align(&[[0.; 7]; 4], 4, 0, 0.).unwrap();
+        let a = align(&[[0.; 7]; 4], 4, 0, 0., true).unwrap();
         assert!((a.nll + 8f64.ln()).abs() < 1e-10);
         assert_eq!(a.grad[0][6], -0.125);
     }
@@ -107,8 +119,11 @@ mod tests {
         let mut grid: Vec<Cell> = (0..24)
             .map(|i| std::array::from_fn(|j| -0.4 - ((17 * i + 23 * j) % 31) as f32 * 0.08))
             .collect();
-        let f = |g: &[Cell]| align(g, 6, 3, SIGMA).unwrap();
+        let f = |g: &[Cell]| align(g, 6, 3, SIGMA, true).unwrap();
         let a = f(&grid);
+        let score = align(&grid, 6, 3, SIGMA, false).unwrap();
+        assert_eq!(a.nll, score.nll);
+        assert!(score.grad.is_empty());
         let mut emitted = 0f32;
         for (i, row) in a.grad.iter().enumerate() {
             emitted -= row[1];
@@ -129,8 +144,8 @@ mod tests {
 
     #[test]
     fn fails_closed_on_bad_grids() {
-        assert!(align(&[], 0, 0, SIGMA).is_err());
-        assert!(align(&[[0.; 7]], 1, 1, SIGMA).is_err());
-        assert!(align(&[[f32::NAN; 7]], 1, 0, SIGMA).is_err());
+        assert!(align(&[], 0, 0, SIGMA, true).is_err());
+        assert!(align(&[[0.; 7]], 1, 1, SIGMA, true).is_err());
+        assert!(align(&[[f32::NAN; 7]], 1, 0, SIGMA, false).is_err());
     }
 }

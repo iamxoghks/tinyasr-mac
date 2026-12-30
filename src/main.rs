@@ -1,16 +1,20 @@
 //! TinyASR Korean fine-tuning. No service, Python interpreter or network at runtime.
 extern crate alloc;
 mod assets;
+mod checkpoint;
 mod data;
 mod draft;
 mod evaluate;
 mod export;
 mod guard;
+mod hotwords;
 mod learn;
 mod model;
 mod optim;
 #[cfg(test)]
 mod parity;
+mod qat;
+mod syllable;
 mod tdt;
 mod tokens;
 mod train;
@@ -75,8 +79,11 @@ enum Cmd {
         #[arg(long)]
         input: PathBuf,
         /// Print changed normalized hypotheses and references to local stderr
-        #[arg(long)]
+        #[arg(long, conflicts_with = "hotwords")]
         show_changes: bool,
+        /// Also score both models with the same private UTF-8 phrase list
+        #[arg(long, value_name = "FILE")]
+        hotwords: Option<PathBuf>,
     },
 }
 
@@ -107,7 +114,8 @@ fn main() -> Result<()> {
             run,
             input,
             show_changes,
-        } => train::test(&run, &input, show_changes),
+            hotwords,
+        } => train::test(&run, &input, show_changes, hotwords.as_deref()),
         Cmd::Train(opt) => {
             let (device, name) = match cli.device {
                 Backend::Cpu => (Device::cpu(), "cpu"),

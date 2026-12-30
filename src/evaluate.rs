@@ -3,11 +3,12 @@
 use crate::{
     assets::{self, TZF, TZF_HASH, VAD, VAD_HASH},
     data::{Dataset, normalized},
+    hotwords::Hotwords,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tinyasr::{Files, Models, Transcription};
+use tinyasr::{Files, Models};
 
 fn distance(reference: &str, decoded: &str) -> usize {
     let a: Vec<_> = reference.chars().collect();
@@ -61,13 +62,17 @@ pub fn load_asr(path: &Path, sha: &str) -> Result<Models> {
     Ok(model)
 }
 
-fn decode(data: &Dataset, path: &Path, sha: &str) -> Result<(Score, Vec<String>)> {
+fn decode(
+    data: &Dataset,
+    path: &Path,
+    sha: &str,
+    hints: &Hotwords,
+) -> Result<(Score, Vec<String>)> {
     let model = load_asr(path, sha)?;
     let (mut errors, mut characters, mut empty) = (0, 0, 0);
     let mut hypotheses = Vec::new();
     for cut in &data.cuts {
-        let mut stream =
-            Transcription::new(&model, "ko", tinyasr::DEFAULT_BEAM).map_err(anyhow::Error::msg)?;
+        let mut stream = hints.stream(&model)?;
         stream.push(&cut.samples()?);
         stream.finish();
         let hypothesis: String = stream.flatten().map(|word| word.text).collect();
@@ -90,9 +95,15 @@ fn decode(data: &Dataset, path: &Path, sha: &str) -> Result<(Score, Vec<String>)
     ))
 }
 
-pub fn compare(data: &Dataset, path: &Path, sha: &str, show_changes: bool) -> Result<Comparison> {
-    let (base, first) = decode(data, Path::new(TZF), TZF_HASH)?;
-    let (candidate, second) = decode(data, path, sha)?;
+pub fn compare(
+    data: &Dataset,
+    path: &Path,
+    sha: &str,
+    show_changes: bool,
+    hints: &Hotwords,
+) -> Result<Comparison> {
+    let (base, first) = decode(data, Path::new(TZF), TZF_HASH, hints)?;
+    let (candidate, second) = decode(data, path, sha, hints)?;
     let (mut better, mut worse, mut changed) = (0, 0, 0);
     for (i, ((one, two), cut)) in first.iter().zip(second).zip(&data.cuts).enumerate() {
         if one == &two {
