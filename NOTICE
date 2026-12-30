@@ -1,0 +1,42 @@
+tinyasr-mac
+Independent Korean fine-tuning port for Apple Silicon
+
+This project adapts the Korean Zapformer v10 and TDT training path of
+TelegramMessenger/TinyASR, licensed under the Apache License, Version 2.0.
+https://huggingface.co/TelegramMessenger/TinyASR/tree/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/train
+
+Original notices for the relevant definitions in train/zapformer_v10
+
+decoder.py, joiner.py
+Copyright 2021 Xiaomi Corp. (author Fangjun Kuang)
+
+model.py
+Copyright 2021-2023 Xiaomi Corp. (authors Fangjun Kuang, Wei Kang, Zengwei Yao)
+
+zapformer.py
+Copyright 2022-2023 Xiaomi Corp. (authors Daniel Povey, Zengwei Yao)
+
+zap_subsampling.py
+Copyright 2023 Xiaomi Corp. (authors Daniel Povey, Zengwei Yao)
+
+scaling.py, zapformer_modules.py, zapformer_utils.py
+Copyright 2022-2023 Xiaomi Corp. (author Daniel Povey)
+
+train.py
+Copyright 2021-2023 Xiaomi Corp. (authors Amir Hussein, Fangjun Kuang,
+Wei Kang, Mingshuang Luo, Zengwei Yao, Daniel Povey)
+
+The port changes the model computations to Rust and MLX, uses a Rust
+log-domain TDT lattice and tiled gradient computation, and implements
+a single-process Adam trainer, optional unused Korean token assignments,
+and TZF7 export. The upstream Python files are not bundled.
+
+The separate upstream Rust engine and its filterbank are fetched at setup.
+https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+
+Optional reproduction data comes from Google FLEURS (ko_kr), CC BY 4.0.
+The helper selects short recordings and creates local manifests.
+https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/ko_kr
+https://creativecommons.org/licenses/by/4.0/
+
+This independent port claims no endorsement from Telegram or the upstream authors.

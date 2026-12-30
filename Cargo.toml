@@ -1,0 +1,32 @@
+[package]
+name = "tinyasr-mac"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+license = "Apache-2.0"
+description = "Korean TinyASR Zapformer fine-tuning on Apple silicon"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+fastrand = "2"
+half = "2"
+hound = "3"
+libc = "0.2"
+mlx-rs = { version = "=0.34.0", features = ["metal-jit"] }
+sentencepiece-rs = "=0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+tinyasr = { path = "runtime/tinyasr" }
+
+[dev-dependencies]
+tempfile = "3"
+
+# The matching upstream filterbank uses the std math path.
+[features]
+default = ["std"]
+std = []

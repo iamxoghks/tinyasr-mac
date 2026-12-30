@@ -1,0 +1,6 @@
+[build]
+jobs = 2
+
+[env]
+CMAKE_BUILD_PARALLEL_LEVEL = "2"
+MLX_RS_METAL_PATH = { value = "target/mlx-metal", relative = true }
