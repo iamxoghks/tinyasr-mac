@@ -21,7 +21,8 @@ use mlx_rs::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+/// Each successive scope includes all tensors trained by the preceding one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     Joiner,
@@ -31,25 +32,17 @@ pub enum Scope {
 }
 impl Scope {
     pub fn trains(self, name: &str) -> bool {
-        if name.starts_with("joiner.") {
-            return true;
+        match name.split_once('.') {
+            Some(("joiner", _)) => true,
+            Some(("decoder", _) | ("lang_dec", "weight")) => self >= Self::Decoder,
+            Some(("encoder", part))
+                if part.starts_with("encoders.3.") || part.starts_with("out_norm.") =>
+            {
+                self >= Self::Last
+            }
+            Some(("encoder" | "encoder_embed", _) | ("lang_embed", "weight")) => self == Self::Full,
+            _ => false,
         }
-        if self == Self::Joiner {
-            return false;
-        }
-        if name.starts_with("decoder.") || name == "lang_dec.weight" {
-            return true;
-        }
-        if self == Self::Decoder {
-            return false;
-        }
-        if name.starts_with("encoder.encoders.3.") || name.starts_with("encoder.out_norm.") {
-            return true;
-        }
-        self == Self::Full
-            && (name.starts_with("encoder.")
-                || name.starts_with("encoder_embed.")
-                || name == "lang_embed.weight")
     }
 }
 
@@ -96,9 +89,10 @@ fn backward(
 }
 
 pub fn features(cut: &Cut) -> Result<Array> {
+    static FILTER: std::sync::LazyLock<Fbank> = std::sync::LazyLock::new(Fbank::new);
     let pcm = cut.samples()?;
     let t = Fbank::num_frames(pcm.len());
-    let f = Fbank::new().frames(&pcm, 0, t);
+    let f = FILTER.frames(&pcm, 0, t);
     Ok(Array::from_slice(&f, &[t as i32, 80]))
 }
 
@@ -112,13 +106,14 @@ pub struct Forward {
 
 struct EncoderTrace {
     features: Array,
-    history: Vec<Array>,
-    stacks: Vec<Stack>,
+    layers: Vec<(Stack, Array)>,
+    output: Array,
     length: i32,
 }
 
 /// The cache is owned by a single run and a single encoder (including QAT mode).
 /// Admission stops at the byte cap. There is no cache file or cross-run reuse.
+#[derive(Default)]
 pub struct EncoderCache {
     values: std::collections::HashMap<String, Array>,
     stats: CacheStats,
@@ -139,18 +134,11 @@ impl EncoderCache {
 
     pub fn new(scope: Scope, mib: usize) -> Result<Self> {
         ensure!(mib <= 512, "use --cache-mib 0..512");
-        let limit_bytes = if matches!(scope, Scope::Joiner | Scope::Decoder) {
-            mib << 20
-        } else {
-            0
-        };
-        Ok(Self {
-            values: Default::default(),
-            stats: CacheStats {
-                limit_bytes,
-                ..Default::default()
-            },
-        })
+        let mut cache = Self::default();
+        if scope < Scope::Last {
+            cache.stats.limit_bytes = mib << 20;
+        }
+        Ok(cache)
     }
 
     pub fn forward(&mut self, w: &Weights, cut: &Cut) -> Result<Forward> {
@@ -179,26 +167,23 @@ impl Forward {
         ensure!(length > 0 && !labels.is_empty(), "empty features or labels");
         let mut hidden = model::embed(w, &features)?;
         hidden.eval()?;
-        let mut history = Vec::new();
-        let mut stacks = Vec::new();
-        for i in 0..4 {
-            let stack = Stack::new(i, length);
+        let mut layers = Vec::with_capacity(model::DOWN.len());
+        for i in 0..model::DOWN.len() {
+            let stack = Stack::new(i, length)?;
             let next = stack.forward(w, &hidden)?;
             next.eval()?;
-            history.push(hidden);
+            layers.push((stack, hidden));
             hidden = next;
-            stacks.push(stack);
         }
         let encoder = model::output(w, &hidden, length)?;
-        history.push(hidden);
         Self::from_encoder(
             w,
             encoder,
             labels,
             Some(EncoderTrace {
                 features,
-                history,
-                stacks,
+                layers,
+                output: hidden,
                 length,
             }),
         )
@@ -254,7 +239,7 @@ impl Forward {
         };
         let enc_grad = project("joiner.encoder_proj", &self.encoder, &de, &mut grad)?;
         let dec_grad = project("joiner.decoder_proj", &self.decoder, &dd, &mut grad)?;
-        if scope != Scope::Joiner {
+        if scope >= Scope::Decoder {
             backward(
                 w,
                 &[],
@@ -264,31 +249,31 @@ impl Forward {
                 &mut grad,
             )?;
         }
-        if scope == Scope::Full || scope == Scope::Last {
+        if scope >= Scope::Last {
             let trace = self
                 .trace
                 .as_ref()
                 .context("cannot backpropagate into a cached encoder")?;
             let mut delta = backward(
                 w,
-                &trace.history[4..],
+                std::slice::from_ref(&trace.output),
                 |s| s.starts_with("encoder.out_norm."),
                 |p, v| model::output(p, &v[0], trace.length),
                 &enc_grad[0],
                 &mut grad,
             )?;
-            for stack in trace.stacks.iter().rev() {
-                if scope == Scope::Last && stack.number != 3 {
-                    break;
-                }
+            for (stack, input) in trace.layers.iter().rev() {
                 delta = backward(
                     w,
-                    std::slice::from_ref(&trace.history[stack.number]),
+                    std::slice::from_ref(input),
                     |s| stack.contains(s),
                     |p, v| stack.forward(p, &v[0]),
                     &delta[0],
                     &mut grad,
                 )?;
+                if scope == Scope::Last {
+                    break;
+                }
             }
             if scope == Scope::Full {
                 backward(
@@ -347,7 +332,6 @@ fn joint_loss(
     for r in ranges.clone() {
         let ep = enc.try_index(r.start as i32..r.end as i32)?;
         let out = joint(w, &ep, dec, &ids)?.contiguous()?;
-        out.eval()?;
         let (rows, rem) = out.try_as_slice::<f32>()?.as_chunks::<7>();
         ensure!(
             rem.is_empty() && rows.len() == r.len() * u,
@@ -385,6 +369,83 @@ fn joint_loss(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn even_a_cached_cut_rejects_mutated_pcm() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let wav = d.path().join("short.wav");
+        let manifest = d.path().join("input.jsonl");
+        std::fs::write(&manifest, r#"{"audio":"short.wav","text":"예시"}"#)?;
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..4000 {
+            writer.write_sample(8192i16)?;
+        }
+        writer.finalize()?;
+        let data = crate::data::Dataset::open(&manifest, None)?;
+        let cut = &data.cuts[0];
+        let mut bytes = std::fs::read(&wav)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(wav, bytes)?;
+        for hit in [false, true] {
+            let mut cache = EncoderCache::new(Scope::Decoder, 1)?;
+            if hit {
+                cache
+                    .values
+                    .insert(cut.pcm_hash.clone(), Array::zeros::<f32>(&[1, 512])?);
+            }
+            let error = cache
+                .forward(&Weights::new(), cut)
+                .err()
+                .context("accepted a stale cut")?;
+            assert!(error.to_string().contains("source changed"));
+            assert_eq!((cache.stats.hits, cache.stats.misses), (0, 0));
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn encoder_cache_and_trainable_weights_are_mutually_exclusive(
+            layer in 0u8..4, limit in 0usize..550, suffix in "[a-z_]{1,16}"
+        ) {
+            let scopes = [Scope::Joiner, Scope::Decoder, Scope::Last, Scope::Full];
+            let keys = [
+                format!("joiner.{suffix}"),
+                format!("decoder.{suffix}"),
+                format!("encoder.encoders.{layer}.{suffix}"),
+                format!("encoder.out_norm.{suffix}"),
+                format!("encoder_embed.{suffix}"),
+                format!("aux.{suffix}"),
+            ];
+            for (s, scope) in scopes.iter().copied().enumerate() {
+                let selected = keys.clone().map(|name| scope.trains(&name));
+                let expected = [
+                    true,
+                    s > 0,
+                    s == 3 || (layer == 3 && s == 2),
+                    s >= 2,
+                    s == 3,
+                    false,
+                ];
+                prop_assert_eq!(selected, expected);
+                let cache = EncoderCache::new(scope, limit);
+                prop_assert_eq!(cache.is_ok(), limit <= 512);
+                if let Ok(cache) = cache {
+                    let bytes = cache.finish().limit_bytes;
+                    prop_assert_eq!(bytes, if selected[3] { 0 } else { limit << 20 });
+                }
+            }
+        }
+    }
     #[test]
     fn only_frozen_encoder_scopes_admit_cached_values() {
         for scope in [Scope::Full, Scope::Last] {

@@ -59,7 +59,7 @@ pub fn embed(w: &Weights, features: &Array) -> Result<Array> {
 
 /// Fourier transform of the triangular frequency bins at each relative lag.
 /// Kept constant under autodiff. Rows give [real frequencies, imaginary frequencies].
-fn angular_basis(t: i32) -> Array {
+fn build_basis(t: i32) -> Array {
     const N: usize = 64;
     let low = 0.001_f64;
     let mut freq = [0.; N];
@@ -92,18 +92,39 @@ fn angular_basis(t: i32) -> Array {
     Array::from_slice(&data, &[2 * t - 1, 128])
 }
 
+/// Only the lag determines a row. Share the table across all four stacks and
+/// all utterances on one MLX thread, without caching any audio or weights.
+fn angular_basis(t: i32) -> Result<Array> {
+    use std::cell::RefCell;
+    const MAX: i32 = crate::data::MAX_SECONDS as i32 * 50;
+    thread_local! {
+        static BASIS: RefCell<BTreeMap<i32,Array>> =
+            RefCell::new(BTreeMap::from([(MAX,build_basis(MAX))]));
+    }
+    if t > MAX {
+        return Ok(build_basis(t));
+    }
+    BASIS.with_borrow_mut(|tables| {
+        if let Some(row) = tables.get(&t) {
+            return Ok(row.clone());
+        }
+        let view = tables[&MAX].try_index(MAX - t..MAX + t - 1)?;
+        tables.insert(t, view.clone());
+        Ok(view)
+    })
+}
+
 pub struct Stack {
-    pub number: usize,
+    number: usize,
     prefix: String,
     basis: Array,
-    lags: Array,
     mask: Array,
     valid: Array,
     times: Array,
 }
 
 impl Stack {
-    pub fn new(number: usize, length: i32) -> Self {
+    pub fn new(number: usize, length: i32) -> Result<Self> {
         let ds = DOWN[number];
         let t = ((length + 3) / 4 * 4) / ds;
         let valid: Vec<f32> = (0..t)
@@ -111,18 +132,14 @@ impl Stack {
             .collect();
         let mask: Vec<f32> = valid.iter().map(|v| (v - 1.) * 1000.).collect();
         let times: Vec<f32> = (1..=t).map(|x| x as f32).collect();
-        let lags: Vec<i32> = (0..t)
-            .flat_map(|i| (0..t).map(move |j| t - 1 - i + j))
-            .collect();
-        Self {
+        Ok(Self {
             number,
             prefix: format!("encoder.encoders.{number}"),
-            basis: angular_basis(t),
-            lags: Array::from_slice(&lags, &[1, t, t]),
+            basis: angular_basis(t)?,
             valid: Array::from_slice(&valid, &[t, 1]),
             mask: Array::from_slice(&mask, &[1, 1, t]),
             times: Array::from_slice(&times, &[t, 1]),
-        }
+        })
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -151,7 +168,7 @@ impl Stack {
         let k = heads(&qkp[1])? * 48f32.sqrt().recip();
         let p = heads(&qkp[2])?;
         let pos = w[&format!("{name}.rel_pos.weight")].matmul(self.basis.transpose()?)?;
-        let pos = p.matmul(pos)?.take_along_axis(&self.lags, 2)?;
+        let pos = relative_shift(p.matmul(pos)?)?;
         let scores = q.matmul(k.transpose_axes(&[0, 2, 1])?)? + pos + &self.mask;
         let weights = ops::softmax_axis(scores, -1, true)?;
         let vg = linear(w, &format!("{name}.vg_in_proj"), x)?.split_at_indices(&[256, 512], 1)?;
@@ -220,12 +237,43 @@ pub fn output(w: &Weights, input: &Array, length: i32) -> Result<Array> {
     rms(w, "encoder.out_norm", &x)
 }
 
+/// Read lag (j - i) without allocating a t × t matrix of gather indices.
+/// Within a head, row i starts at (t - 1) + i * (2t - 2).
+fn relative_shift(scores: Array) -> Result<Array> {
+    let (h, t) = (scores.shape()[0], scores.shape()[1]);
+    assert!(t > 0 && scores.shape() == [h, t, 2 * t - 1]);
+    let width = i64::from(2 * t - 1);
+    scores.as_strided(
+        &[h, t, t],
+        &[i64::from(t) * width, width - 1, 1],
+        (t - 1) as usize,
+    )
+}
+
+fn embeddings(weight: &Array, ids: &[i32]) -> Result<Array> {
+    // A gather with duplicate indices uses unordered additions in the Metal
+    // backward pass. Gather each distinct row once and reduce its occurrences
+    // by a small incidence matrix. Both axes are bounded by 257, not VOCAB.
+    let mut rows = ids.to_vec();
+    rows.sort_unstable();
+    rows.dedup();
+    let n = ids.len() as i32;
+    if rows.len() == ids.len() {
+        return weight.take_axis(Array::from_slice(ids, &[n]), 0);
+    }
+    let rows = Array::from_slice(&rows, &[rows.len() as i32]);
+    let select = Array::from_slice(ids, &[n, 1])
+        .eq(&rows)?
+        .as_dtype(weight.dtype())?;
+    select.matmul(weight.take_axis(rows, 0)?)
+}
+
 /// The prediction history consists of a blank followed by the reference ids.
 /// Five left padding vectors are truly zero, unlike the learned blank embedding.
 pub fn decoder(w: &Weights, labels: &[i32]) -> Result<Array> {
     let n = labels.len() as i32 + 1;
     let ids: Vec<i32> = std::iter::once(0).chain(labels.iter().copied()).collect();
-    let e = w["decoder.embedding.weight"].take_axis(Array::from_slice(&ids, &[n]), 0)?;
+    let e = embeddings(&w["decoder.embedding.weight"], &ids)?;
     let e = ops::concatenate(&[Array::zeros::<f32>(&[5, 512])?, e], 0)?.reshape(&[1, -1, 512])?;
     let k = w["decoder.conv.weight"].transpose_axes(&[0, 2, 1])?;
     let h = nn::relu(ops::conv1d(e, k, 1, 0, 1, 128)?)?;
@@ -235,4 +283,181 @@ pub fn decoder(w: &Weights, labels: &[i32]) -> Result<Array> {
     let delta = linear(w, "decoder.conv2_out", &(&vg[0] * nn::silu(&vg[1])?))?;
     let h = h.reshape(&[-1, 512])?.try_index(3..)?;
     Ok(h + delta * &w["decoder.conv2_gate.g"] + w["lang_dec.weight"].try_index(0)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        data::{Dataset, RATE},
+        fbank::Fbank,
+        guard::Guard,
+    };
+    use std::{hint::black_box, path::Path, time::Instant};
+
+    #[test]
+    fn shifted_scores_and_gradients_match_each_lag() -> anyhow::Result<()> {
+        use mlx_rs::transforms::fallible_vjp;
+        for t in [1usize, 2, 3, 7, 16, 127, 256, 750] {
+            let width = 2 * t - 1;
+            let data: Vec<_> = (0..4 * t * width).map(|x| x as f32).collect();
+            let seed: Vec<_> = (1..=4 * t * t).map(|x| x as f32).collect();
+            let x = Array::from_slice(&data, &[4, t as i32, width as i32]);
+            let dy = Array::from_slice(&seed, &[4, t as i32, t as i32]);
+            let (out, dx) = fallible_vjp(|x| Ok(vec![relative_shift(x[0].clone())?]), &[x], &[dy])?;
+            let y = out[0].contiguous()?;
+            let rows = y.try_as_slice::<f32>()?;
+            let mut expected = vec![0f32; data.len()];
+            assert_eq!(rows.len(), seed.len());
+            for i in 0..4 * t {
+                let start = i * width + t - 1 - i % t;
+                let row = i * t..(i + 1) * t;
+                assert_eq!(&rows[row.clone()], &data[start..start + t]);
+                expected[start..start + t].copy_from_slice(&seed[row]);
+            }
+            assert!(dx[0].contiguous()?.try_as_slice::<f32>()? == expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Metal repeated-index gradient reproducibility"]
+    fn repeated_decoder_rows_have_reproducible_gradients() -> anyhow::Result<()> {
+        use mlx_rs::{Device, with_device};
+        use proptest::prelude::*;
+        let _guard = Guard::acquire(true)?;
+        with_device(Device::gpu(), || -> anyhow::Result<()> {
+            let original = (0..63).map(|i| i * i % 7).collect::<Vec<_>>();
+            check_reduction(&original, 16)?;
+            proptest!(ProptestConfig::with_cases(24), |(mut ids in prop::collection::vec(1i32..8, 9..=257))| {
+                ids[0] = 0;
+                check_reduction(&ids, 3).unwrap();
+            });
+            Ok(())
+        })
+    }
+
+    fn check_reduction(ids: &[i32], repeats: usize) -> anyhow::Result<()> {
+        use mlx_rs::transforms::fallible_vjp;
+        let (n, d) = (ids.len(), 512usize);
+        let values = (0..8 * d)
+            .map(|i| (i as f32 - 256.) / 4096.)
+            .collect::<Vec<_>>();
+        let w = Array::from_slice(&values, &[8, d as i32]);
+        let dy = (0..n * d)
+            .map(|i| ((i * 71 % 257) as f32 - 128.) / 1234.)
+            .collect::<Vec<_>>();
+        let mut wanted = vec![0f64; 8 * d];
+        for (i, &v) in dy.iter().enumerate() {
+            wanted[ids[i / d] as usize * d + i % d] += v as f64;
+        }
+        let dy = Array::from_slice(&dy, &[n as i32, d as i32]);
+        let run = || -> anyhow::Result<Vec<f32>> {
+            let (e, g) = fallible_vjp(
+                |args| Ok(vec![embeddings(&args[0], ids)?]),
+                std::slice::from_ref(&w),
+                std::slice::from_ref(&dy),
+            )?;
+            for (row, &id) in e[0].try_as_slice::<f32>()?.chunks_exact(d).zip(ids) {
+                let offset = id as usize * d;
+                assert_eq!(row, &values[offset..offset + d]);
+            }
+            Ok(g[0].try_as_slice::<f32>()?.to_vec())
+        };
+        let reference = run()?;
+        assert!(
+            reference
+                .iter()
+                .zip(wanted)
+                .all(|(&v, y)| (v as f64 - y).abs() < 1e-6)
+        );
+        for _ in 0..repeats {
+            let actual = run()?;
+            let different = actual
+                .iter()
+                .zip(&reference)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            assert_eq!(different, 0, "repeated decoder tokens changed the gradient");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn views_share_one_allocation_for_every_supported_length() -> anyhow::Result<()> {
+        let full = angular_basis(750)?;
+        let data = full.try_as_slice::<f32>()?;
+        for n in 1..=750 {
+            let view = angular_basis(n)?;
+            let start = (750 - n as usize) * 128;
+            let rows = view.try_as_slice::<f32>()?;
+            assert_eq!(rows.len(), (2 * n as usize - 1) * 128);
+            assert_eq!(rows.as_ptr(), data[start..].as_ptr(), "copied view for {n}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FLEURS train and dev; times positional tables only"]
+    fn relative_positions_on_public_cut_lengths() -> anyhow::Result<()> {
+        let _guard = Guard::acquire(true)?;
+        let mut lengths = Vec::new();
+        for manifest in ["runtime/fleurs/train.jsonl", "runtime/fleurs/dev.jsonl"] {
+            for cut in Dataset::open(Path::new(manifest), None)?.cuts {
+                let samples = (cut.seconds() * RATE as f64).round() as usize;
+                let frames = Fbank::num_frames(samples) as i32;
+                let padded = ((frames - 7) / 2 + 3) / 4 * 4;
+                lengths.extend(DOWN.map(|scale| padded / scale));
+            }
+        }
+        let measure = |cached: bool, rounds: usize| -> Result<f64> {
+            let start = Instant::now();
+            for &n in lengths.iter().cycle().take(rounds * lengths.len()) {
+                let result = if cached {
+                    angular_basis(black_box(n))?
+                } else {
+                    build_basis(black_box(n))
+                };
+                result.eval()?;
+                black_box(result);
+            }
+            Ok(start.elapsed().as_secs_f64() * 1000. / rounds as f64)
+        };
+        let cold = measure(true, 1)?;
+        eprintln!(
+            "{} table views, first pass with cache construction {cold:.6} ms",
+            lengths.len()
+        );
+        lengths
+            .iter()
+            .copied()
+            .chain([1, 748, 750, 751])
+            .try_for_each(|n| -> anyhow::Result<()> {
+                let expected = build_basis(n);
+                let actual = angular_basis(n)?;
+                assert_eq!(actual.shape(), expected.shape());
+                let a = actual.try_as_slice::<f32>()?;
+                let b = expected.try_as_slice::<f32>()?;
+                assert!(a.iter().zip(b).all(|(v, w)| v.to_bits() == w.to_bits()));
+                Ok(())
+            })?;
+        let mut runs = [Vec::new(), Vec::new()];
+        for i in 0..7 {
+            for slot in [i % 2, 1 - i % 2] {
+                // Amortize timer resolution on the short, already-cached path.
+                runs[slot].push(measure(slot == 1, if slot == 1 { 1000 } else { 1 })?);
+            }
+        }
+        eprintln!("rebuild ms {:?} cached ms {:?}", runs[0], runs[1]);
+        for times in &mut runs {
+            times.sort_by(f64::total_cmp);
+        }
+        eprintln!(
+            "median {:.6} -> {:.6} ms ({:.2}x) for table preparation alone",
+            runs[0][3],
+            runs[1][3],
+            runs[0][3] / runs[1][3]
+        );
+        Ok(())
+    }
 }

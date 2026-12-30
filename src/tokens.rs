@@ -152,6 +152,38 @@ mod tests {
     use super::*;
     #[test]
     #[ignore = "requires ko tokenizer"]
+    fn reserved_rows_preserve_order_for_unknown_syllable_sequences() -> Result<()> {
+        use proptest::prelude::*;
+        let stock = Korean::load()?;
+        let missing: Vec<_> = ('가'..='힣')
+            .filter(|&ch| !stock.pieces.iter().any(|s| s.contains(ch)))
+            .take(10)
+            .collect();
+        assert_eq!(missing.len(), 10);
+        let all: String = missing.iter().collect();
+        assert!(Korean::load()?.with_syllables(&all).is_err());
+        let nfd: String = missing[..9].iter().collect::<String>().nfd().collect();
+        let extended = Korean::load()?.with_syllables(&nfd)?;
+        assert_eq!(extended.pieces[..23], stock.pieces[..23]);
+        assert_eq!(extended.pieces[32..], stock.pieces[32..]);
+        assert!(extended.encode(&all).is_err());
+        proptest!(|(rows in prop::collection::vec(0usize..9, 1..=258))| {
+            let text: String = rows.iter().map(|&i| missing[i]).collect();
+            let ids = extended.encode(&text);
+            // One word-boundary token, then one row per new syllable.
+            if rows.len() < 256 {
+                let expected: Vec<_> = std::iter::once(3)
+                    .chain(rows.iter().map(|&i| 23 + i as i32)).collect();
+                prop_assert_eq!(ids.unwrap(), expected);
+            } else {
+                prop_assert!(ids.is_err());
+            }
+        });
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires ko tokenizer"]
     fn optional_syllables_only_use_unassigned_rows() -> Result<()> {
         let stock = Korean::load()?;
         ensure!(stock.encode("윷판").is_err());

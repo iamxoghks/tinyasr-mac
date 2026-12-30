@@ -1,8 +1,7 @@
 //! Adam-step checkpoints. Publish a new, synced payload before replacing the
 //! small pointer. Resume always writes to a fresh run, never into its source.
-use crate::{assets, learn::Scope, model::Weights, optim::Adam};
+use crate::{assets, export, learn::Scope, model::Weights, optim::Adam};
 use anyhow::{Context, Result, ensure};
-use mlx_rs::{Array, Device, transforms::eval, with_device};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -46,10 +45,6 @@ impl Writer {
             "incomplete Adam state"
         );
         let path = payload(dir, adam.steps);
-        ensure!(
-            !path.exists() && !path.is_symlink(),
-            "checkpoint already exists"
-        );
         let mut tensors = Weights::new();
         for (key, first) in &adam.first {
             tensors.insert(format!("param.{key}"), w[key].clone());
@@ -61,16 +56,13 @@ impl Writer {
             ("signature".into(), signature.to_owned()),
             ("step".into(), adam.steps.to_string()),
         ]);
-        with_device(Device::cpu(), || {
-            Array::save_safetensors(&tensors, Some(&metadata), &path)
-        })?;
-        File::open(&path)?.sync_all()?;
+        export::save_new(&tensors, &metadata, &path)?;
         let record = Pointer {
             step: adam.steps,
             sha256: assets::hash_file(&path)?,
         };
         let pending = dir.join(format!("resume-{}.pending", adam.steps));
-        assets::write_new(&pending, &serde_json::to_vec_pretty(&record)?)?;
+        assets::write_json(&pending, &record)?;
         let folder = File::open(dir)?;
         folder.sync_all()?;
         fs::rename(&pending, dir.join("resume.json"))?;
@@ -96,11 +88,7 @@ pub fn load(dir: &Path, signature: &str, scope: Scope, w: &mut Weights) -> Resul
         "missing checkpoint payload"
     );
     assets::verify(&path, &record.sha256)?;
-    let (mut data, meta) = with_device(Device::cpu(), || -> Result<_> {
-        let (data, meta) = Array::load_safetensors_with_metadata(&path)?;
-        eval(data.values())?;
-        Ok((data, meta))
-    })?;
+    let (mut data, meta) = export::read_state(&path)?;
     ensure!(
         meta.get("format").is_some_and(|v| v == FORMAT)
             && meta
@@ -151,6 +139,77 @@ pub fn load(dir: &Path, signature: &str, scope: Scope, w: &mut Weights) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlx_rs::Array;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20))]
+        #[test]
+        fn interruption_preserves_future_updates(
+            (gradients,cut) in (2usize..=10).prop_flat_map(|n|
+                (prop::collection::vec((-100i16..=100,1i16..=100,1usize..50),n),1..n)),
+            byte in any::<usize>()
+        ) {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path();
+            let named =
+                |v: &[f32]| Weights::from([("joiner.x".to_owned(), Array::from_slice(v, &[2]))]);
+            let mut control = named(&[0.1, -2.]);
+            let mut adam = Adam::default();
+            let run = |w: &mut Weights, a: &mut Adam, slice: &[(i16, i16, usize)]| {
+                for &(x, y, n) in slice {
+                    a.update(w, named(&[x as f32, y as f32]), n, 1e-3).unwrap();
+                }
+            };
+            run(&mut control, &mut adam, &gradients[..cut]);
+            Writer::default()
+                .save(dir, "test", &control, &adam)
+                .unwrap();
+            let mut resumed = named(&[0., 0.]);
+            let mut state = load(dir, "test", Scope::Joiner, &mut resumed).unwrap();
+            run(&mut control, &mut adam, &gradients[cut..]);
+            run(&mut resumed, &mut state, &gradients[cut..]);
+            prop_assert_eq!(state.steps, gradients.len());
+            for (a, b) in [
+                (&control, &resumed),
+                (&adam.first, &state.first),
+                (&adam.second, &state.second),
+            ] {
+                prop_assert_eq!(
+                    a["joiner.x"].as_slice::<f32>(),
+                    b["joiner.x"].as_slice::<f32>()
+                );
+            }
+            let path = payload(dir, cut);
+            let mut bytes = fs::read(&path).unwrap();
+            let i = byte % bytes.len();
+            bytes[i] ^= 1;
+            fs::write(path, bytes).unwrap();
+            prop_assert!(load(dir, "test", Scope::Joiner, &mut resumed).is_err());
+        }
+
+        #[test]
+        fn checkpoint_destinations_never_follow_symlinks(
+            data in prop::option::of(prop::collection::vec(any::<u8>(), 0..512))
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("unrelated.safetensors");
+            if let Some(bytes) = &data {
+                fs::write(&target, bytes).unwrap();
+            }
+            let w = Weights::from([("joiner.x".to_owned(), Array::from_slice(&[1f32], &[1]))]);
+            let adam = Adam { steps: 1, first: w.clone(), second: w.clone() };
+            let model = dir.path().join("model.safetensors");
+            let state = payload(dir.path(), 1);
+            for link in [&model, &state] {
+                std::os::unix::fs::symlink(&target, link).unwrap();
+            }
+            prop_assert!(export::save_checkpoint(&w, &model, "").is_err());
+            prop_assert!(Writer::default().save(dir.path(), "test", &w, &adam).is_err());
+            prop_assert!(model.is_symlink() && state.is_symlink());
+            prop_assert_eq!(fs::read(&target).ok(), data);
+        }
+    }
     #[test]
     fn atomic_checkpoint_keeps_adam_and_rejects_corruption() -> Result<()> {
         let d = tempfile::tempdir()?;

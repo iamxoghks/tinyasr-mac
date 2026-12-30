@@ -65,6 +65,10 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub fn write_json(path: &Path, data: &impl serde::Serialize) -> Result<()> {
+    write_new(path, &serde_json::to_vec_pretty(data)?)
+}
+
 /// Only one component under the ignored, private local output directory.
 pub fn run_path(name: &str) -> Result<PathBuf> {
     ensure!(

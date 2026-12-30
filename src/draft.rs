@@ -10,7 +10,6 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use std::path::{Path, PathBuf};
 use tinyasr::Word;
-use unicode_normalization::UnicodeNormalization;
 
 mod pauses;
 
@@ -98,8 +97,14 @@ fn segments(words: &[Word], total: usize) -> Result<Vec<Span>> {
     Ok(result)
 }
 
-/// Examine only unassigned time; do not replace an existing hypothesis. Long
-/// spans are subdivided evenly so the last window isn't a tiny fragment.
+/// Adjacent, balanced half-open windows. WAV duration fits u32 on this 64-bit target.
+fn parts(a: usize, b: usize) -> impl Iterator<Item = (usize, usize)> {
+    let n = b - a;
+    let count = n.div_ceil(12 * RATE);
+    (0..count).map(move |i| (a + i * n / count, a + (i + 1) * n / count))
+}
+
+/// Examine only unassigned time; do not replace an existing hypothesis.
 fn gaps(clips: &[Span], total: usize) -> Vec<(usize, usize)> {
     let mut windows = Vec::new();
     let mut a = 0;
@@ -108,12 +113,8 @@ fn gaps(clips: &[Span], total: usize) -> Vec<(usize, usize)> {
         .map(|c| (c.start, c.end))
         .chain([(total, total)])
     {
-        let n = b.saturating_sub(a);
-        if n >= 2 * RATE || clips.is_empty() {
-            let count = n.div_ceil(12 * RATE);
-            for i in 0..count {
-                windows.push((a + i * n / count, a + (i + 1) * n / count));
-            }
+        if b.saturating_sub(a) >= 2 * RATE || clips.is_empty() {
+            windows.extend(parts(a, b));
         }
         a = end;
     }
@@ -134,10 +135,7 @@ fn retry_gaps(
         if !pcm.iter().any(|v| v.abs() > 1e-5) {
             continue;
         }
-        let mut tx = hints.stream(model)?;
-        tx.push(&pcm);
-        tx.finish();
-        let words: Vec<_> = tx.flatten().collect();
+        let words: Vec<_> = hints.words(model, &pcm)?.collect();
         if !words.is_empty() {
             for mut clip in segments(&words, b - a)? {
                 clip.start += a;
@@ -182,16 +180,9 @@ fn cut_id(group: &str, i: usize, clip: &Span) -> String {
 }
 
 pub fn draft(opt: &Options) -> Result<()> {
-    let group: String = opt.group.trim().nfc().collect();
+    let group = data::trim_nfc(&opt.group);
     ensure!(!group.is_empty(), "empty group");
-    let audio = opt.audio.canonicalize()?;
-    ensure!(
-        audio.is_file()
-            && audio
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("wav")),
-        "expected a local WAV file"
-    );
+    let audio = data::local_wav(&opt.audio)?;
     let out = destination(&opt.out)?;
     let sidecar = opt.pause_review.as_deref().map(destination).transpose()?;
     ensure!(sidecar.as_ref() != Some(&out), "use distinct output files");
@@ -205,7 +196,7 @@ pub fn draft(opt: &Options) -> Result<()> {
     let digest = hash_file(&audio)?;
     let model = match &opt.run {
         Some(run) => train::candidate(run)?,
-        None => evaluate::load_asr(Path::new(assets::TZF), assets::TZF_HASH)?,
+        None => evaluate::load_asr(Path::new(assets::TZF), assets::TZF_HASH, 4)?,
     };
     let mut tx = hints.stream(&model)?;
     let mut review = sidecar.as_ref().map(|_| pauses::Scan::new()).transpose()?;
@@ -258,6 +249,66 @@ pub fn draft(opt: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn windows_partition_the_whole_interval(
+            a in 0u32..=u32::MAX, b in 0u32..=u32::MAX
+        ) {
+            let (a, b) = (a.min(b) as usize, a.max(b) as usize);
+            let mut last = a;
+            let mut max = 0;
+            let mut min = usize::MAX;
+            for (left, right) in parts(a, b) {
+                prop_assert_eq!(last, left);
+                prop_assert!(left < right && right <= b);
+                last = right;
+                max = max.max(right - left);
+                min = min.min(right - left);
+            }
+            prop_assert_eq!(last, b);
+            prop_assert!(max <= 12 * RATE && max.saturating_sub(min) <= 1);
+        }
+
+        #[test]
+        fn chronological_words_are_never_dropped_or_duplicated(
+            durations in prop::collection::vec((10u32..180,0u32..120,any::<bool>()),1..70)
+        ) {
+            let mut tick = 0u32;
+            let words: Vec<_> = durations
+                .into_iter()
+                .enumerate()
+                .map(|(i, (len, gap, stop))| {
+                    tick += gap;
+                    let start = tick as f32 / 100.;
+                    tick += len;
+                    Word {
+                        start,
+                        end: tick as f32 / 100.,
+                        text: format!("w{i}{}", if stop { "." } else { "" }),
+                        join: false,
+                    }
+                })
+                .collect();
+            let total = tick as usize * RATE / 100 + RATE;
+            let spans = segments(&words, total).unwrap();
+            let text = spans
+                .iter()
+                .flat_map(|s| s.text.split_whitespace())
+                .collect::<Vec<_>>();
+            prop_assert_eq!(
+                text,
+                words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>()
+            );
+            prop_assert!(spans.windows(2).all(|w| w[0].end <= w[1].start));
+            prop_assert!(spans.iter().all(|s| s.end <= total
+                && (RATE / 4..=MAX_SECONDS * RATE).contains(&(s.end - s.start))));
+            for (a, b) in gaps(&spans, total) {
+                prop_assert!(spans.iter().all(|s| b <= s.start || s.end <= a));
+            }
+        }
+    }
     #[test]
     fn long_leading_internal_and_trailing_gaps_do_not_overlap_words() {
         let span = |a: usize, b: usize| Span {

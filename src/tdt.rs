@@ -5,7 +5,7 @@
 //! Each cell stores only log P(blank), log P(next label), and log P(d=0..4).
 //! The softmax normalization over *all* 3104 tokens is handled by the joiner.
 //! See TelegramMessenger/TinyASR train/support/tdt/tdt_loss.py (Apache-2.0).
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 pub const SIGMA: f32 = 0.05;
 pub type Cell = [f32; 7];
@@ -32,9 +32,7 @@ pub fn align(
     sigma: f32,
     backward: bool,
 ) -> Result<Alignment> {
-    let cols = labels
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("label count overflow"))?;
+    let cols = labels.checked_add(1).context("label count overflow")?;
     let end = cells.len();
     ensure!(
         frames > 0 && frames.checked_mul(cols) == Some(end),
@@ -101,6 +99,87 @@ pub fn align(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    // Independent oracle: enumerate complete paths in (time,label) coordinates.
+    // No logadd, flattened successor formula or backward recurrence is shared.
+    fn enumerate(grid: &[Cell], frames: usize, cols: usize) -> (f64, Vec<[f64; 7]>) {
+        struct Paths<'a> {
+            grid: &'a [Cell],
+            frames: usize,
+            cols: usize,
+            sum: f64,
+            counts: Vec<[f64; 7]>,
+            path: Vec<(usize, usize, usize)>,
+        }
+        impl Paths<'_> {
+            fn walk(&mut self, time: usize, label: usize, p: f64) {
+                if time == self.frames {
+                    if label + 1 == self.cols {
+                        self.sum += p;
+                        for &(i, token, duration) in &self.path {
+                            self.counts[i][token] += p;
+                            self.counts[i][duration + 2] += p;
+                        }
+                    }
+                    return;
+                }
+                let i = time * self.cols + label;
+                let cell = self.grid[i];
+                for token in 0..=1 {
+                    for duration in 0..=4 {
+                        if token + duration == 0
+                            || label + token >= self.cols
+                            || time + duration > self.frames
+                            || (token == 1 && time + duration == self.frames)
+                        {
+                            continue;
+                        }
+                        let weight =
+                            (f64::from(cell[token] - SIGMA) + f64::from(cell[duration + 2])).exp();
+                        self.path.push((i, token, duration));
+                        self.walk(time + duration, label + token, p * weight);
+                        self.path.pop();
+                    }
+                }
+            }
+        }
+        let mut paths = Paths {
+            grid,
+            frames,
+            cols,
+            sum: 0.,
+            counts: vec![[0.; 7]; grid.len()],
+            path: Vec::new(),
+        };
+        paths.walk(0, 0, 1.);
+        (
+            -paths.sum.ln(),
+            paths
+                .counts
+                .into_iter()
+                .map(|row| row.map(|v| -v / paths.sum))
+                .collect(),
+        )
+    }
+
+    proptest! {
+        #[test]
+        fn all_small_path_weights_and_edge_posteriors(
+            (t,u,cells) in (1usize..=5,0usize..=3).prop_flat_map(|(t,u)|
+                (Just(t),Just(u),prop::collection::vec(prop::array::uniform7(-12f32..0.),t*(u+1))))
+        ) {
+            let (nll, counts) = enumerate(&cells, t, u + 1);
+            let scored = align(&cells, t, u, SIGMA, false).unwrap();
+            let full = align(&cells, t, u, SIGMA, true).unwrap();
+            prop_assert_eq!(scored.nll, full.nll);
+            prop_assert!(scored.grad.is_empty());
+            prop_assert!((nll - full.nll).abs() < 1e-10);
+            for (got, want) in full.grad.iter().flatten().zip(counts.iter().flatten()) {
+                prop_assert!((f64::from(*got) - want).abs() < 1e-6);
+            }
+        }
+    }
 
     #[test]
     fn terminating_blank_and_same_frame_labels() {

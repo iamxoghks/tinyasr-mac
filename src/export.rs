@@ -18,12 +18,25 @@ use std::{
 
 /// MLX's safetensors Load primitive only implements CPU evaluation. Use the
 /// CPU stream for file I/O even when the surrounding graph targets Metal.
-pub fn read_weights(path: &Path) -> Result<Weights> {
+pub fn read_state(path: &Path) -> Result<(Weights, HashMap<String, String>)> {
     with_device(Device::cpu(), || {
-        let weights: Weights = Array::load_safetensors(path)?.into_iter().collect();
+        let (weights, meta) = Array::load_safetensors_with_metadata(path)?;
         eval(weights.values())?;
-        Ok(weights)
+        Ok((weights.into_iter().collect(), meta))
     })
+}
+
+pub fn read_weights(path: &Path) -> Result<Weights> {
+    Ok(read_state(path)?.0)
+}
+
+pub fn save_new(w: &Weights, meta: &HashMap<String, String>, path: &Path) -> Result<()> {
+    let file = File::create_new(path).context("cannot reserve new checkpoint")?;
+    with_device(Device::cpu(), || {
+        Array::save_safetensors(w, Some(meta), path)
+    })?;
+    file.sync_all()?;
+    Ok(())
 }
 
 pub fn load() -> Result<Weights> {
@@ -38,7 +51,6 @@ pub fn load() -> Result<Weights> {
 }
 
 pub fn save_checkpoint(w: &Weights, path: &Path, extra: &str) -> Result<()> {
-    ensure!(!path.exists(), "checkpoint already exists");
     let meta: HashMap<String, String> = [
         ("format", "pt"),
         ("precision", "float32"),
@@ -49,10 +61,7 @@ pub fn save_checkpoint(w: &Weights, path: &Path, extra: &str) -> Result<()> {
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .collect();
-    with_device(Device::cpu(), || {
-        Array::save_safetensors(w, Some(&meta), path)
-    })?;
-    File::open(path)?.sync_all()?;
+    save_new(w, &meta, path)?;
     let read = read_weights(path)?;
     ensure!(read.len() == w.len(), "incomplete checkpoint");
     for (key, param) in w {
@@ -82,11 +91,15 @@ pub struct Quantizer {
 
 type Scheme = BTreeMap<String, Quantizer>;
 
-struct Layout<'a> {
-    bytes: &'a mut [u8],
+struct Layout {
+    bytes: Vec<u8>,
     cursor: usize,
 }
-impl Layout<'_> {
+impl Layout {
+    fn open() -> Result<Self> {
+        let bytes = assets::inflated(Path::new(assets::TZF), assets::TZF_HASH, 64 << 20)?;
+        Ok(Self { bytes, cursor: 0 })
+    }
     fn bytes(&mut self, n: usize) -> Result<&mut [u8]> {
         let i = self.cursor;
         self.cursor = i.checked_add(n).context("TZF offset overflow")?;
@@ -102,8 +115,9 @@ impl Layout<'_> {
         let n = u16::from_le_bytes(self.bytes(2)?.try_into()?);
         Ok(std::str::from_utf8(self.bytes(n as usize)?)?.to_owned())
     }
-    fn align(&mut self) {
+    fn aligned(&mut self, n: usize) -> Result<&mut [u8]> {
         self.cursor = self.cursor.next_multiple_of(4);
+        self.bytes(n)
     }
 
     fn tensors(&mut self, w: &Weights, scope: Option<Scope>) -> Result<(usize, Scheme)> {
@@ -139,143 +153,123 @@ impl Layout<'_> {
         ensure!(matches && kind <= 1, "incorrect tensor layout {name}");
         let size = p.size();
         let selected = scope.is_some_and(|s| s.trains(&name));
-        let mut changes = 0;
         if kind == 0 {
-            self.align();
-            let buf = self.bytes(size * 4)?;
-            if selected {
-                let scale =
-                    if name.starts_with("encoder.encoders.") && name.ends_with(".proj.weight") {
-                        ((dims[1] as f64).sqrt().recip() / 0.3) as f32
-                    } else {
-                        1.0
-                    };
-                let param = p.contiguous()?;
-                for (&v, dest) in param
-                    .try_as_slice::<f32>()?
-                    .iter()
-                    .zip(buf.chunks_exact_mut(4))
-                {
-                    let b = (v * scale).to_le_bytes();
-                    changes += usize::from(dest != b);
-                    dest.copy_from_slice(&b);
-                }
-            }
-        } else {
-            let (bits, group, scale_type) = (self.u8()?, self.u32()?, self.u8()?);
-            ensure!(
-                matches!(bits, 4 | 8)
-                    && group > 0
-                    && group.is_multiple_of(2)
-                    && rank == 2
-                    && (dims[1] as usize).is_multiple_of(group)
-                    && size.is_multiple_of(group)
-                    && scale_type == 1,
-                "invalid quantizer"
-            );
-            ensure!(
-                scheme.insert(name, Quantizer { bits, group }).is_none(),
-                "duplicate quantizer"
-            );
-            self.align();
-            let n = size * bits / 8;
+            let dest = self.aligned(4 * size)?;
             if !selected {
-                self.bytes(n)?;
-                self.align();
-                self.bytes(2 * size / group)?;
-            } else {
-                let param = p.contiguous()?;
-                let (q, s) = quantize(param.try_as_slice::<f32>()?, bits, group)?;
-                ensure!(
-                    q.len() == n && s.len() == 2 * size / group,
-                    "packed size mismatch"
-                );
-                for bytes in [&q, &s] {
-                    self.align();
-                    let dest = self.bytes(bytes.len())?;
-                    changes += usize::from(dest != bytes.as_slice());
-                    dest.copy_from_slice(bytes);
-                }
+                return Ok(0);
             }
+            let param = p.contiguous()?;
+            let values = param.try_as_slice::<f32>()?;
+            let scaled;
+            let data = if name.starts_with("encoder.encoders.") && name.ends_with(".proj.weight") {
+                let scale = ((dims[1] as f64).sqrt().recip() / 0.3) as f32;
+                scaled = values.iter().map(|v| v * scale).collect::<Vec<_>>();
+                scaled.as_slice()
+            } else {
+                values
+            };
+            return Ok(replace(dest, bytemuck::cast_slice(data))? as usize);
         }
-        Ok(usize::from(changes > 0))
+
+        let quant = Quantizer {
+            bits: self.u8()?,
+            group: self.u32()?,
+        };
+        let scale_type = self.u8()?;
+        ensure!(
+            rank == 2 && scale_type == 1 && quant.valid(dims[1] as usize) && quant.valid(size),
+            "invalid quantizer"
+        );
+        ensure!(scheme.insert(name, quant).is_none(), "duplicate quantizer");
+        let codes = size * quant.bits / 8;
+        let scales = 2 * size / quant.group;
+        if !selected {
+            self.aligned(codes)?;
+            self.aligned(scales)?;
+            return Ok(0);
+        }
+        let param = p.contiguous()?;
+        let (q, s) = quantize(param.try_as_slice::<f32>()?, quant.bits, quant.group)?;
+        let changed = replace(self.aligned(codes)?, &q)?;
+        let rescaled = replace(self.aligned(scales)?, &s)?;
+        Ok((changed || rescaled) as usize)
     }
 }
 
+fn replace(dest: &mut [u8], data: &[u8]) -> Result<bool> {
+    ensure!(dest.len() == data.len(), "packed size mismatch");
+    if dest == data {
+        return Ok(false);
+    }
+    dest.copy_from_slice(data);
+    Ok(true)
+}
+
 pub fn quantizers(w: &Weights) -> Result<Scheme> {
-    let mut bytes = assets::inflated(Path::new(assets::TZF), assets::TZF_HASH, 64 << 20)?;
-    let mut layout = Layout {
-        bytes: &mut bytes,
-        cursor: 0,
-    };
-    let (_, scheme) = layout.tensors(w, None)?;
+    let (_, scheme) = Layout::open()?.tensors(w, None)?;
     ensure!(scheme.len() == 166, "unexpected Korean quantization scheme");
     Ok(scheme)
 }
 
 impl Quantizer {
-    /// Reuse the exact exporter for rounding, clipping and f16 scale storage.
-    /// Evaluation here is detached: the trainer explicitly supplies the STE.
-    pub fn simulate(self, param: &Array) -> Result<Array> {
-        let packed = param.contiguous()?;
-        let values = packed.try_as_slice::<f32>()?;
-        ensure!(
-            matches!(self.bits, 4 | 8)
-                && self.group > 0
-                && self.group.is_multiple_of(2)
-                && values.len().is_multiple_of(self.group),
-            "invalid simulated quantization group"
-        );
-        let (codes, scales) = quantize(values, self.bits, self.group)?;
-        let mut out = Vec::with_capacity(values.len());
-        let stride = self.group * self.bits / 8;
-        for (q, s) in codes.chunks_exact(stride).zip(scales.chunks_exact(2)) {
-            let scale = f16::from_le_bytes([s[0], s[1]]).to_f32();
-            if self.bits == 4 {
-                for &v in q {
-                    out.push((f32::from(v & 15) - 8.) * scale);
-                    out.push((f32::from(v >> 4) - 8.) * scale);
-                }
-            } else {
-                out.extend(q.iter().map(|&v| (v as i8) as f32 * scale));
+    fn valid(self, size: usize) -> bool {
+        matches!(self.bits, 4 | 8)
+            && self.group > 0
+            && self.group.is_multiple_of(2)
+            && size.is_multiple_of(self.group)
+    }
+
+    /// Share rounding and f16 scales between export and simulation. Scratch
+    /// space is one group, independent of the size of the matrix.
+    fn groups(self, values: &[f32], mut use_codes: impl FnMut(&[i8], f16)) -> Result<()> {
+        ensure!(self.valid(values.len()), "invalid quantization group");
+        let limit = if self.bits == 4 { 7.0 } else { 127.0 };
+        let mut codes = vec![0i8; self.group];
+        for chunk in values.chunks_exact(self.group) {
+            let max = chunk.iter().map(|v| v.abs()).fold(0f32, f32::max);
+            let scale = if max > 0. { max / limit } else { 1. };
+            let stored = f16::from_f32(scale);
+            ensure!(
+                stored.is_finite() && chunk.iter().all(|v| v.is_finite()),
+                "non-finite quantization"
+            );
+            for (q, v) in codes.iter_mut().zip(chunk) {
+                *q = (v / scale).round_ties_even().clamp(-limit, limit) as i8;
             }
+            use_codes(&codes, stored);
         }
-        ensure!(out.len() == values.len(), "incomplete simulated weights");
+        Ok(())
+    }
+
+    /// The identity STE is supplied by the trainer. Avoid packing a deployment
+    /// byte stream just to unpack it immediately into a detached MLX array.
+    pub fn simulate(self, param: &Array) -> Result<Array> {
+        let mut out = Vec::with_capacity(param.size());
+        self.groups(param.contiguous()?.try_as_slice::<f32>()?, |q, s| {
+            let scale = s.to_f32();
+            out.extend(q.iter().map(|&v| f32::from(v) * scale));
+        })?;
         Ok(Array::from_slice(&out, param.shape()))
     }
 }
 
 fn quantize(values: &[f32], bits: usize, group: usize) -> Result<(Vec<u8>, Vec<u8>)> {
-    let mut codes = Vec::with_capacity(values.len() * bits / 8);
-    let mut scales = Vec::with_capacity(values.len() / group * 2);
-    let limit = if bits == 4 { 7.0 } else { 127.0 };
-    for chunk in values.chunks_exact(group) {
-        let max = chunk.iter().map(|v| v.abs()).fold(0f32, f32::max);
-        let scale = if max > 0. { max / limit } else { 1. };
-        let stored = f16::from_f32(scale);
-        ensure!(
-            stored.is_finite() && chunk.iter().all(|v| v.is_finite()),
-            "non-finite quantization"
-        );
-        scales.extend(stored.to_le_bytes());
-        let code = |v: f32| (v / scale).round_ties_even().clamp(-limit, limit) as i8;
+    let (mut codes, mut scales) = (Vec::new(), Vec::new());
+    Quantizer { bits, group }.groups(values, |q, s| {
+        scales.extend(s.to_le_bytes());
         if bits == 4 {
-            for pair in chunk.chunks_exact(2) {
-                codes.push((code(pair[0]) + 8) as u8 | (((code(pair[1]) + 8) as u8) << 4));
-            }
+            codes.extend(
+                q.chunks_exact(2)
+                    .map(|p| ((p[0] + 8) as u8) | (((p[1] + 8) as u8) << 4)),
+            );
         } else {
-            codes.extend(chunk.iter().map(|&v| code(v) as u8));
+            codes.extend_from_slice(bytemuck::cast_slice(q));
         }
-    }
+    })?;
     Ok((codes, scales))
 }
-
 pub fn pack(w: &Weights, scope: Scope, tok: &crate::tokens::Korean) -> Result<(Vec<u8>, usize)> {
-    let mut bytes = assets::inflated(Path::new(assets::TZF), assets::TZF_HASH, 64 << 20)?;
-    let mut layout = Layout {
-        bytes: &mut bytes,
-        cursor: 0,
-    };
+    let mut layout = Layout::open()?;
     let (changed, _) = layout.tensors(w, Some(scope))?;
     let start = layout.cursor;
     for (i, piece) in tok.pieces.iter().enumerate() {
@@ -295,6 +289,7 @@ pub fn pack(w: &Weights, scope: Scope, tok: &crate::tokens::Korean) -> Result<(V
         layout.cursor == layout.bytes.len(),
         "unexpected trailing bytes"
     );
+    let mut bytes = layout.bytes;
     if !tok.extra.is_empty() {
         bytes.truncate(start);
         for piece in &tok.pieces {
@@ -315,6 +310,51 @@ pub fn write_gzip(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn quantization_rejects_partial_final_groups(
+            pairs in 1usize..64, n in 0usize..8, extra in 0usize..256,
+        ) {
+            let group = 2 * pairs;
+            let len = group * n + 1 + extra % (group - 1);
+            for bits in [4, 8] {
+                prop_assert!(quantize(&vec![0.; len], bits, group).is_err());
+            }
+        }
+
+        #[test]
+        fn qat_matches_the_actual_deployment_bytes(
+            x in prop::collection::vec(-1024f32..1024., 128),
+            bits in prop::sample::select(vec![4usize,8]),
+            group in prop::sample::select(vec![2usize,4,8,16,32,64,128])
+        ) {
+            let (packed, scales) = quantize(&x, bits, group).unwrap();
+            let a = Array::from_slice(&x, &[1, 128]);
+            let simulated = Quantizer { bits, group }.simulate(&a).unwrap();
+            prop_assert_eq!(packed.len() * 8, x.len() * bits);
+            prop_assert_eq!(scales.len() * group, x.len() * 2);
+            for (i, &v) in simulated.as_slice::<f32>().iter().enumerate() {
+                let j = i / group * 2;
+                let scale = f16::from_le_bytes([scales[j], scales[j + 1]]).to_f32();
+                let q = if bits == 4 {
+                    ((packed[i / 2] >> ((i % 2) * 4)) & 15) as i8 - 8
+                } else {
+                    packed[i] as i8
+                };
+                prop_assert_eq!(v.to_bits(), (q as f32 * scale).to_bits());
+                prop_assert!((v - x[i]).abs() <= scale * 0.501 + x[i].abs() * 0.0005);
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_groups_are_never_truncated() {
+        for (bits, group) in [(4, 0), (8, 3), (4, 8), (2, 4)] {
+            assert!(quantize(&[0.; 4], bits, group).is_err());
+        }
+    }
     #[test]
     fn simulated_values_use_signed_codes_group_boundaries_and_stored_scales() -> Result<()> {
         let p = Array::from_slice(&[-7., 7., 0.5, 1.5, -14., 14., 3., 1.], &[2, 4]);

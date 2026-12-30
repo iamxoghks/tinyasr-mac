@@ -93,30 +93,27 @@ fn main() -> Result<()> {
         libc::umask(0o077);
     }
     let cli = Cli::parse();
-    if let Cmd::Vocab {
-        ref terms,
-        ref syllables,
-    } = cli.command
-    {
-        return tokens::Korean::load()?
-            .with_syllables(syllables)?
-            .audit(terms);
-    }
-    if let Cmd::Check(ref input) = cli.command {
-        train::check(input)?;
-        return Ok(());
-    }
-    let guard = guard::Guard::acquire(cli.wait)?;
+    let acquire = || guard::Guard::acquire(cli.wait);
     match cli.command {
-        Cmd::Check(_) | Cmd::Vocab { .. } => unreachable!(),
-        Cmd::Draft(options) => draft::draft(&options),
+        Cmd::Vocab { terms, syllables } => tokens::Korean::load()?
+            .with_syllables(&syllables)?
+            .audit(&terms),
+        Cmd::Check(input) => train::check(&input).map(|_| ()),
+        Cmd::Draft(options) => {
+            let _guard = acquire()?;
+            draft::draft(&options)
+        }
         Cmd::Test {
             run,
             input,
             show_changes,
             hotwords,
-        } => train::test(&run, &input, show_changes, hotwords.as_deref()),
+        } => {
+            let _guard = acquire()?;
+            train::test(&run, &input, show_changes, hotwords.as_deref())
+        }
         Cmd::Train(opt) => {
+            let guard = acquire()?;
             let (device, name) = match cli.device {
                 Backend::Cpu => (Device::cpu(), "cpu"),
                 Backend::Metal => (Device::gpu(), "metal"),

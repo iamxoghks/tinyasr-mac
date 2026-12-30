@@ -32,13 +32,16 @@ a single-process Adam trainer, optional unused Korean token assignments,
 and TZF7 export. Version 0.2 adds run-local encoder reuse, optional
 weight-only quantization-aware training using the deployment layout,
 Korean syllable initialization, resumable Adam state and local inference
-options. The upstream Python files are not bundled.
+options. Further changes reuse lag tables, group repeated decoder indices
+for the backward pass and share quantization arithmetic with export.
+The upstream Python files are not bundled.
 
 The separate upstream Rust engine and its filterbank are fetched at setup.
 https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84
 
 Optional reproduction data comes from Google FLEURS (ko_kr), CC BY 4.0.
-The helper selects short recordings and creates local manifests.
+The helper selects short recordings and creates local manifests. The
+optional benchmark concatenates training excerpts for a local draft test.
 https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/ko_kr
 https://creativecommons.org/licenses/by/4.0/
 

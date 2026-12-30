@@ -2,7 +2,7 @@
 // Modified for tinyasr-mac. Adapted the TinyASR fine-tuning workflow to a single-process Rust trainer on macOS.
 // See NOTICE for upstream source and original copyright notices.
 use crate::{
-    assets::{self, hash_file, write_new},
+    assets::{self, hash_file, write_json},
     checkpoint,
     data::{Dataset, Fingerprints},
     evaluate::{self, Comparison},
@@ -191,9 +191,9 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
         &extra_syllables,
         syllable_init,
         &train.manifest_hash,
-        &train.ids,
+        train.resume_ids(),
         &valid.manifest_hash,
-        &valid.ids,
+        valid.resume_ids(),
     ))?;
     let mut w = export::load()?;
     let mut adam = if let Some(source) = &opt.resume {
@@ -285,10 +285,7 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
     guard.before_save()?;
     let checkpoint = dir.join("model.safetensors");
     export::save_checkpoint(&w, &checkpoint, &extra_syllables)?;
-    write_new(
-        &dir.join("tokens.json"),
-        &serde_json::to_vec_pretty(&tok.pieces)?,
-    )?;
+    write_json(&dir.join("tokens.json"), &tok.pieces)?;
     let runtime = dir.join("ko.tzf.gz");
     let (bytes, changed_runtime_tensors) = export::pack(&w, opt.scope, &tok)?;
     ensure!(
@@ -299,7 +296,7 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
     drop((w, bytes));
     memory::clear_cache()?;
     let tzf_sha256 = hash_file(&runtime)?;
-    let validation = evaluate::compare(&valid, &runtime, &tzf_sha256, false, &Hotwords::default())?;
+    let (validation, _) = evaluate::compare(&valid, &runtime, &tzf_sha256, false, None)?;
     eprintln!("validation {}", serde_json::to_string(&validation)?);
     let report = Report {
         experiment: format!("ko-zapformer-tdt-unpruned-mlx-{device}"),
@@ -333,10 +330,7 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
         valid_ids: valid.ids,
     };
     // Only a complete, reloaded run receives a report.
-    write_new(
-        &dir.join("report.json"),
-        &serde_json::to_vec_pretty(&report)?,
-    )?;
+    write_json(&dir.join("report.json"), &report)?;
     println!("{}", dir.display());
     Ok(())
 }
@@ -353,7 +347,7 @@ fn completed(run: &str) -> Result<(PathBuf, Report)> {
 
 pub fn candidate(run: &str) -> Result<tinyasr::Models> {
     let (dir, report) = completed(run)?;
-    evaluate::load_asr(&dir.join("ko.tzf.gz"), &report.tzf_sha256)
+    evaluate::load_asr(&dir.join("ko.tzf.gz"), &report.tzf_sha256, 4)
 }
 
 pub fn test(run: &str, path: &Path, show_changes: bool, hotwords: Option<&Path>) -> Result<()> {
@@ -364,25 +358,19 @@ pub fn test(run: &str, path: &Path, show_changes: bool, hotwords: Option<&Path>)
     report.train_ids.disjoint(&test.ids)?;
     report.valid_ids.disjoint(&test.ids)?;
     let hints = Hotwords::load(hotwords)?;
-    let raw = evaluate::compare(
+    let (raw, biased) = evaluate::compare(
         &test,
         &dir.join("ko.tzf.gz"),
         &report.tzf_sha256,
         show_changes,
-        &Hotwords::default(),
+        hotwords.map(|_| &hints),
     )?;
     let mut result = serde_json::to_value(raw)?;
-    if hotwords.is_some() {
-        let biased = evaluate::compare(
-            &test,
-            &dir.join("ko.tzf.gz"),
-            &report.tzf_sha256,
-            false,
-            &hints,
-        )?;
+    if let Some(biased) = biased {
         result["with_hotwords"] = serde_json::to_value(biased)?;
     }
-    write_new(&out, &serde_json::to_vec_pretty(&result)?)?;
-    println!("{}", serde_json::to_string_pretty(&result)?);
+    let text = serde_json::to_string_pretty(&result)?;
+    assets::write_new(&out, text.as_bytes())?;
+    println!("{text}");
     Ok(())
 }

@@ -7,7 +7,8 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -82,7 +83,7 @@ fn current_rss() -> Result<u64> {
 pub struct Guard {
     _file: File,
     peak: Arc<AtomicU64>,
-    done: Arc<AtomicBool>,
+    done: mpsc::Sender<()>,
     watcher: Option<thread::JoinHandle<()>>,
 }
 
@@ -98,18 +99,14 @@ impl Guard {
             .open(dir.join("heavy.lock"))?;
         let mut announced = false;
         loop {
-            match file.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) if wait => {
-                    if !announced {
-                        eprintln!("Waiting for LocalAI heavy.lock ...");
-                    }
-                    file.lock()?;
+            if let Err(e) = file.try_lock() {
+                if !wait || !matches!(e, std::fs::TryLockError::WouldBlock) {
+                    return Err(e).context("LocalAI heavy.lock unavailable; use --wait to queue");
                 }
-                Err(error) => {
-                    return Err(error)
-                        .context("LocalAI heavy.lock unavailable; use --wait to queue");
+                if !announced {
+                    eprintln!("Waiting for LocalAI heavy.lock ...");
                 }
+                file.lock()?;
             }
             let free = available(&query("/usr/bin/vm_stat", &[])?)?;
             let ac = power()?;
@@ -130,22 +127,20 @@ impl Guard {
             }
             thread::sleep(Duration::from_secs(5));
         }
-        let peak = Arc::new(AtomicU64::new(current_rss()?));
-        let done = Arc::new(AtomicBool::new(false));
+        let initial = current_rss()?;
+        ensure!(initial < RSS_LIMIT, "initial RSS already at 3 GiB limit");
+        let peak = Arc::new(AtomicU64::new(initial));
         let sample = peak.clone();
-        let stop = done.clone();
+        let (done, stop) = mpsc::channel();
+        let interval = Duration::from_millis(100);
         let watcher = thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                match current_rss() {
-                    Ok(n) if n < RSS_LIMIT => {
-                        sample.fetch_max(n, Ordering::Relaxed);
-                    }
-                    _ => {
-                        eprintln!("stopping because RSS is unobservable or exceeded 3 GiB");
-                        std::process::exit(75);
-                    }
+            while stop.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let rss = current_rss().unwrap_or(RSS_LIMIT);
+                if rss >= RSS_LIMIT {
+                    eprintln!("stopping because RSS is unobservable or exceeded 3 GiB");
+                    std::process::exit(75);
                 }
-                thread::sleep(Duration::from_millis(100));
+                sample.fetch_max(rss, Ordering::Relaxed);
             }
         });
         Ok(Self {
@@ -170,7 +165,7 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::Relaxed);
+        let _ = self.done.send(());
         if let Some(t) = self.watcher.take() {
             let _ = t.join();
         }

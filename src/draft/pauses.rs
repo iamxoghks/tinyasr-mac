@@ -1,5 +1,5 @@
 //! A second opinion for otherwise uncovered speech. Never overwrite the draft.
-use super::{Span, cut_id};
+use super::{Span, cut_id, parts};
 use crate::{
     assets,
     data::{self, RATE},
@@ -71,33 +71,34 @@ fn windows(flags: &[bool], clips: &[Span], total: usize) -> Vec<(usize, usize)> 
     if let Some(a) = start {
         spans.push((a, end));
     }
-    let mut selected = Vec::new();
-    for (first, last) in spans {
-        let a = (first * CHUNK).saturating_sub(RATE * 2 / 5);
-        let n = (last * CHUNK + RATE * 2 / 5).min(total) - a;
-        let count = n.div_ceil(12 * RATE);
-        for part in 0..count {
-            let left = a + part * n / count;
-            let right = a + (part + 1) * n / count;
+    // A run can cross a cut. Inspect nine extra centers on each side. Any
+    // ten consecutive hits must then include a center inside this window.
+    let index = |x: usize| x.saturating_sub(CHUNK / 2).div_ceil(CHUNK);
+    let pad = RATE * 2 / 5;
+    spans
+        .into_iter()
+        .flat_map(|(first, last)| {
+            parts(
+                (first * CHUNK).saturating_sub(pad),
+                (last * CHUNK + pad).min(total),
+            )
+        })
+        .filter(|&(a, b)| {
+            let lo = index(a).saturating_sub(MISSED - 1);
+            let hi = (index(b) + MISSED - 1).min(total / CHUNK);
+            let mut next = clips.partition_point(|c| c.end <= lo * CHUNK + CHUNK / 2);
             let mut missing = 0;
-            for (i, &speech) in flags
-                .iter()
-                .enumerate()
-                .take(right / CHUNK)
-                .skip(left.div_ceil(CHUNK))
-            {
+            (lo..hi).any(|i| {
                 let center = i * CHUNK + CHUNK / 2;
-                let next = clips.partition_point(|c| c.end <= center);
-                let covered = clips.get(next).is_some_and(|c| c.start <= center);
-                missing = if speech && !covered { missing + 1 } else { 0 };
-                if missing == MISSED {
-                    selected.push((left, right));
-                    break;
+                while next < clips.len() && clips[next].end <= center {
+                    next += 1;
                 }
-            }
-        }
-    }
-    selected
+                let covered = clips.get(next).is_some_and(|c| c.start <= center);
+                missing = if flags[i] && !covered { missing + 1 } else { 0 };
+                missing == MISSED
+            })
+        })
+        .collect()
 }
 
 pub(super) fn alternatives(
@@ -110,11 +111,9 @@ pub(super) fn alternatives(
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for &(a, b) in windows {
-        let mut stream = hints.stream(model)?;
-        stream.push(&data::read_window(audio, a.try_into()?, Some(b - a))?);
-        stream.finish();
+        let pcm = data::read_window(audio, a.try_into()?, Some(b - a))?;
         let mut text = String::new();
-        for word in stream.flatten() {
+        for word in hints.words(model, &pcm)? {
             if !word.join && !text.is_empty() {
                 text.push(' ');
             }
@@ -145,6 +144,98 @@ pub(super) fn alternatives(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn uncovered_centers_match_a_global_scan(
+            size in 380usize..=1800, tail in 0usize..CHUNK, seed in any::<u64>()
+        ) {
+            let total = size * CHUNK - tail;
+            let mut rng = fastrand::Rng::with_seed(seed);
+            let flags = (0..size).map(|_| rng.usize(..100) < 90).collect::<Vec<_>>();
+            let mut clips = Vec::new();
+            let mut cursor = 0;
+            while cursor < total {
+                let start = cursor + rng.usize(0..CHUNK * 25);
+                if start >= total {
+                    break;
+                }
+                let end = (start + rng.usize(4000..40000)).min(total);
+                clips.push(Span {
+                    start,
+                    end,
+                    text: String::new(),
+                    retry: false,
+                });
+                cursor = end;
+            }
+            let out = windows(&flags, &clips, total);
+            prop_assert!(out.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+            prop_assert!(
+                out.iter()
+                    .all(|&(a, b)| b <= total && (RATE / 4..=12 * RATE).contains(&(b - a)))
+            );
+            // Independent oracle: slide the threshold across the entire file
+            // before partitioning, then check both coverage and false alarms.
+            let missing = (0..total / CHUNK)
+                .map(|i| {
+                    let center = i * CHUNK + CHUNK / 2;
+                    flags[i] && !clips.iter().any(|c| (c.start..c.end).contains(&center))
+                })
+                .collect::<Vec<_>>();
+            let mut required = vec![false; missing.len()];
+            for (i, w) in missing.windows(MISSED).enumerate() {
+                if w.iter().all(|&x| x) {
+                    required[i..i + MISSED].fill(true);
+                }
+            }
+            let centers = required
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| **v)
+                .map(|(i, _)| i * CHUNK + CHUNK / 2)
+                .collect::<Vec<_>>();
+            prop_assert!(
+                centers
+                    .iter()
+                    .all(|i| out.iter().any(|&(a, b)| (a..b).contains(i)))
+            );
+            prop_assert!(
+                out.iter()
+                    .all(|&(a, b)| centers.iter().any(|i| (a..b).contains(i)))
+            );
+        }
+    }
+    #[test]
+    fn a_missed_run_may_straddle_any_window_boundary() {
+        let total = 24 * RATE;
+        let flags = vec![true; total / CHUNK];
+        for shift in 0..=MISSED {
+            for n in [MISSED - 1, MISSED, MISSED + 1] {
+                let start = total / 2 - shift * CHUNK;
+                let end = start + n * CHUNK;
+                let clip = |start, end| Span {
+                    start,
+                    end,
+                    text: String::new(),
+                    retry: false,
+                };
+                let out = windows(&flags, &[clip(0, start), clip(end, total)], total);
+                assert_eq!(out.is_empty(), n < MISSED, "shift {shift} n {n}");
+                for i in start / CHUNK..end / CHUNK {
+                    let center = i * CHUNK + CHUNK / 2;
+                    assert_eq!(
+                        out.iter()
+                            .filter(|&&(a, b)| (a..b).contains(&center))
+                            .count(),
+                        usize::from(n >= MISSED),
+                        "shift {shift} n {n} chunk {i}"
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn only_uncovered_speech_is_offered_and_windows_are_bounded() {
         let mut flags = vec![false; 1000];

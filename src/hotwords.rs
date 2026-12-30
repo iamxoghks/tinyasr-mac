@@ -2,7 +2,6 @@
 use anyhow::{Context, Result, ensure};
 use std::{fs::File, io::Read, path::Path};
 use tinyasr::{Models, Transcription};
-use unicode_normalization::UnicodeNormalization;
 
 // The pinned engine consumes at most MAX_PHRASES * 2 explicit phrases.
 const MAX_PHRASES: usize = 64;
@@ -26,7 +25,7 @@ impl Hotwords {
         ensure!(raw.len() as u64 <= MAX_BYTES, "hotword file exceeds 64 KiB");
         let mut phrases = Vec::new();
         for (i, line) in raw.trim_start_matches('\u{feff}').lines().enumerate() {
-            let phrase: String = line.trim().nfc().collect();
+            let phrase = crate::data::trim_nfc(line);
             if phrase.is_empty() || phrases.contains(&phrase) {
                 continue;
             }
@@ -54,12 +53,67 @@ impl Hotwords {
         }
         Ok(tx)
     }
+
+    pub fn words<'a>(
+        &self,
+        model: &'a Models,
+        pcm: &[f32],
+    ) -> Result<impl Iterator<Item = tinyasr::Word> + 'a> {
+        let mut stream = self.stream(model)?;
+        stream.push(pcm);
+        stream.finish();
+        Ok(stream.flatten())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::fs;
+    use unicode_normalization::UnicodeNormalization;
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn private_phrases_keep_order_without_logging(
+            ids in prop::collection::vec(0u8..95,1..180),
+            decomposed:bool,
+        ) {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("hidden-words.txt");
+            let lines = ids
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    let name = format!("하늘{n}");
+                    if i % 2 == 0 && decomposed {
+                        name.nfd().collect()
+                    } else {
+                        name
+                    }
+                })
+                .collect::<Vec<String>>();
+            fs::write(&file, format!("\u{feff} {}\n", lines.join(" \r\n "))).unwrap();
+            let mut expected = Vec::new();
+            for id in ids {
+                let word = format!("하늘{id}");
+                if !expected.contains(&word) {
+                    expected.push(word);
+                }
+            }
+            match Hotwords::load(Some(&file)) {
+                Ok(hints) => {
+                    prop_assert!(expected.len() <= 64);
+                    prop_assert_eq!(hints.0, expected);
+                }
+                Err(e) => {
+                    prop_assert!(expected.len() > 64);
+                    let msg = format!("{e:#}");
+                    prop_assert!(!msg.contains("하늘") && !msg.contains("hidden-words"));
+                }
+            }
+        }
+    }
     #[test]
     fn private_list_is_bounded_normalized_and_not_echoed() -> Result<()> {
         assert!(Hotwords::load(None)?.0.is_empty());

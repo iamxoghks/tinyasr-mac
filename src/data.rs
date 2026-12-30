@@ -47,7 +47,7 @@ fn present_review<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Er
     bool::deserialize(d).map(Some)
 }
 
-fn identifier(value: &str) -> String {
+pub fn trim_nfc(value: &str) -> String {
     value.trim().nfc().collect()
 }
 
@@ -59,8 +59,8 @@ impl Row {
         };
         self.sha256.is_some()
             && self.duration.is_some()
-            && identifier(id)
-                .strip_prefix(&identifier(group))
+            && trim_nfc(id)
+                .strip_prefix(&trim_nfc(group))
                 .and_then(|s| s.strip_prefix("-retry-").or_else(|| s.strip_prefix('-')))
                 .is_some_and(|s| s.len() >= 5 && s.bytes().all(|c| c.is_ascii_digit()))
     }
@@ -85,10 +85,10 @@ pub struct Cut {
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
-pub struct Fingerprints {
-    pub source: Vec<String>,
-    pub text: Vec<String>,
-    pub pcm: Vec<String>,
+pub struct Fingerprints<T = Vec<String>> {
+    pub source: T,
+    pub text: T,
+    pub pcm: T,
 }
 
 impl Fingerprints {
@@ -121,6 +121,18 @@ fn samples(seconds: f64) -> Result<u32> {
 }
 
 type Reader = WavReader<BufReader<File>>;
+
+pub fn local_wav(path: &Path) -> Result<PathBuf> {
+    let audio = path.canonicalize()?;
+    ensure!(
+        audio.is_file()
+            && audio
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav")),
+        "expected a local WAV file"
+    );
+    Ok(audio)
+}
 
 fn open_wav(audio: &Path) -> Result<Reader> {
     let wav = WavReader::open(audio)?;
@@ -185,15 +197,28 @@ pub fn stream_wav(audio: &Path, mut push: impl FnMut(&[f32])) -> Result<usize> {
 }
 
 fn pcm_hash(pcm: &[f32]) -> String {
-    let bytes: Vec<_> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
-    sha256(&bytes)
+    // Apple Silicon stores f32 in little-endian order. Keep the exact bits
+    // for resume and WAV rechecks, including the sign bit of zero.
+    sha256(bytemuck::cast_slice(pcm))
 }
 
-pub fn normalized(text: &str) -> String {
+fn legacy_text(text: &str) -> String {
     text.nfc()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+fn canonical(chars: &str) -> String {
+    chars
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .nfc()
+        .collect()
+}
+
+pub fn normalized(text: &str) -> String {
+    canonical(&legacy_text(text))
 }
 
 impl Cut {
@@ -208,15 +233,28 @@ impl Cut {
 }
 
 impl Dataset {
+    /// Bind checkpoints to the original per-row hashes. Additional split
+    /// aliases appended below are derived entirely from these same inputs.
+    pub fn resume_ids(&self) -> Fingerprints<&[String]> {
+        let n = self.cuts.len();
+        Fingerprints {
+            source: &self.ids.source,
+            text: &self.ids.text[..n],
+            pcm: &self.ids.pcm[..n],
+        }
+    }
+
     /// Resolve relative audio names next to the manifest. Preflight every row
     /// before making the first update. Keep audio out of the long-lived index.
     pub fn open(path: &Path, tokenizer: Option<&Korean>) -> Result<Self> {
-        let mut ids = Fingerprints::default();
+        let mut ids: Fingerprints = Fingerprints::default();
+        let (mut text_aliases, mut pcm_aliases) = (Vec::new(), Vec::new());
         let mut cuts = Vec::new();
         let mut names = HashSet::new();
         let mut waveforms = HashSet::new();
         let mut recordings = std::collections::HashMap::new();
         let manifest_hash = hash_file(path)?;
+        let parent = path.parent().unwrap_or(Path::new("."));
         for (i, line) in BufReader::new(File::open(path)?).lines().enumerate() {
             let line = line?;
             if line.trim().is_empty() {
@@ -226,26 +264,15 @@ impl Dataset {
                 let row: Row = serde_json::from_str(&line)?;
                 row.check_review()?;
                 if let Some(id) = row.id {
-                    let id = identifier(&id);
+                    let id = trim_nfc(&id);
                     ensure!(
                         !id.is_empty() && names.insert(id),
                         "missing or duplicate id"
                     );
                 }
-                let audio = path
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .join(row.audio)
-                    .canonicalize()?;
-                ensure!(
-                    audio.is_file()
-                        && audio
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav")),
-                    "expected a local WAV file"
-                );
-                let text: String = row.text.trim().nfc().collect();
-                let norm = normalized(&text);
+                let audio = local_wav(&parent.join(row.audio))?;
+                let text = trim_nfc(&row.text);
+                let norm = legacy_text(&text);
                 ensure!(
                     !norm.is_empty() && text.len() <= 4096,
                     "missing or overlong transcript"
@@ -256,12 +283,21 @@ impl Dataset {
                     .unwrap_or_default();
                 let offset = samples(row.start)?;
                 let count = row.duration.map(samples).transpose()?.map(|s| s as usize);
-                let pcm = read_segment(&audio, offset, count)?;
-                let pcm_hash = pcm_hash(&pcm);
-                ensure!(
-                    waveforms.insert(pcm_hash.clone()),
-                    "duplicate waveform within split"
-                );
+                let mut pcm = read_segment(&audio, offset, count)?;
+                let digest_pcm = pcm_hash(&pcm);
+                let key = if pcm.iter().any(|v| v.to_bits() == (-0f32).to_bits()) {
+                    for v in &mut pcm {
+                        if *v == 0. {
+                            *v = 0.;
+                        }
+                    }
+                    let key = pcm_hash(&pcm);
+                    pcm_aliases.push(key.clone());
+                    key
+                } else {
+                    digest_pcm.clone()
+                };
+                ensure!(waveforms.insert(key), "duplicate waveform within split");
                 if !recordings.contains_key(&audio) {
                     recordings.insert(audio.clone(), hash_file(&audio)?);
                 }
@@ -270,7 +306,7 @@ impl Dataset {
                     ensure!(digest == &expected, "WAV checksum mismatch");
                 }
                 if let Some(group) = row.group {
-                    let group = identifier(&group);
+                    let group = trim_nfc(&group);
                     ensure!(!group.is_empty(), "empty group");
                     ids.source.push(sha256(group.as_bytes()));
                     // Also match v0.1 reports that stored decomposed macOS input.
@@ -281,20 +317,26 @@ impl Dataset {
                 }
                 ids.source.push(digest.clone());
                 ids.text.push(sha256(norm.as_bytes()));
-                ids.pcm.push(pcm_hash.clone());
+                let comparable = canonical(&norm);
+                if comparable != norm {
+                    text_aliases.push(sha256(comparable.as_bytes()));
+                }
+                ids.pcm.push(digest_pcm.clone());
                 cuts.push(Cut {
                     audio,
                     text,
                     tokens,
                     offset,
                     count: pcm.len(),
-                    pcm_hash,
+                    pcm_hash: digest_pcm,
                 });
                 Ok(())
             };
             add().with_context(|| format!("{} line {}", path.display(), i + 1))?;
         }
         ensure!(!cuts.is_empty(), "empty input");
+        ids.text.extend(text_aliases);
+        ids.pcm.extend(pcm_aliases);
         ensure!(
             hash_file(path)? == manifest_hash,
             "manifest changed during preflight"
@@ -313,7 +355,121 @@ impl Dataset {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::fs;
+
+    proptest! {
+        #[test]
+        fn korean_keys_and_legacy_reviews(
+            name in "[가-힣]{1,10}", n in 1usize..1_000_001, retry: bool,
+            review in 0u8..4, explicit: bool, padded: bool
+        ) {
+            let nfd = name.nfd().collect::<String>();
+            let spaced: String = nfd.chars().flat_map(|ch| [ch, ' ', '.']).collect();
+            prop_assert_eq!(normalized(&spaced), name.clone());
+            let group = if padded { format!("  {nfd} ") } else { nfd };
+            prop_assert_eq!(trim_nfc(&group), name.clone());
+            let separator = if retry { "-retry-" } else { "-" };
+            let mut row = serde_json::json!({
+                "id":format!("{name}{separator}{n:05}"), "group":group,
+                "audio":"clip.wav","text":"예시","duration":1,"sha256":"hash"
+            });
+            if explicit {
+                row["origin"] = "draft".into();
+            }
+            match review {
+                0 => (),
+                1 => row["reviewed"] = serde_json::Value::Null,
+                x => row["reviewed"] = (x == 3).into(),
+            }
+            let accepted =
+                serde_json::from_value::<Row>(row).is_ok_and(|r| r.check_review().is_ok());
+            prop_assert_eq!(accepted, review == 3);
+        }
+
+        #[test]
+        fn split_overlap_is_symmetric(
+            a in prop::collection::vec(0u8..12,0..10),
+            b in prop::collection::vec(0u8..12,0..10),
+            channel in 0..3usize,
+        ) {
+            let fingerprints = |values: &[u8]| {
+                let mut ids: Fingerprints = Fingerprints::default();
+                let dst = match channel {
+                    0 => &mut ids.source,
+                    1 => &mut ids.pcm,
+                    _ => &mut ids.text,
+                };
+                dst.extend(values.iter().map(u8::to_string));
+                ids
+            };
+            let (left, right) = (fingerprints(&a), fingerprints(&b));
+            let distinct = !a.iter().any(|x| b.contains(x));
+            prop_assert_eq!(left.disjoint(&right).is_ok(), distinct);
+            prop_assert_eq!(right.disjoint(&left).is_ok(), distinct);
+        }
+
+        #[test]
+        fn sample_offsets_survive_json(n in 0u32..=u32::MAX) {
+            let encoded = serde_json::to_vec(&(f64::from(n) / RATE as f64)).unwrap();
+            prop_assert_eq!(
+                samples(serde_json::from_slice(&encoded).unwrap()).unwrap(),
+                n
+            );
+        }
+    }
+    #[test]
+    fn spellings_stay_normalized_after_removing_separators() {
+        for (a, b) in [("ᄀ ᅡ", "가"), ("가.ᆨ", "각"), ("İ", "i\u{307}")] {
+            assert_eq!(normalized(a), normalized(b));
+            assert_eq!(normalized(&normalized(a)), normalized(a));
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn signed_zero_cannot_hide_repeated_audio(
+            stride in 2..=RATE / 4, offset in 0..RATE / 4,
+        ) {
+            check_zeros(stride, offset).unwrap();
+        }
+    }
+
+    fn check_zeros(stride: usize, offset: usize) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let spec = hound::WavSpec {
+            sample_rate: 16000,
+            bits_per_sample: 32,
+            channels: 1,
+            sample_format: SampleFormat::Float,
+        };
+        let make = |id: &str, zero: f32| -> Result<Dataset> {
+            let audio = format!("{id}.wav");
+            let mut w = hound::WavWriter::create(temp.path().join(&audio), spec)?;
+            for i in 0..RATE / 4 {
+                w.write_sample(if i % stride == offset % stride {
+                    zero
+                } else {
+                    0.125
+                })?;
+            }
+            w.finalize()?;
+            let input = temp.path().join(id);
+            fs::write(
+                &input,
+                serde_json::json!({"audio":audio,"text":id}).to_string(),
+            )?;
+            Dataset::open(&input, None)
+        };
+        let positive = make("one", 0.)?;
+        let negative = make("two", -0.)?;
+        assert_eq!(positive.cuts[0].samples()?, negative.cuts[0].samples()?);
+        assert_ne!(positive.resume_ids().pcm, negative.resume_ids().pcm);
+        assert!(positive.ids.disjoint(&negative.ids).is_err());
+        assert!(negative.ids.disjoint(&positive.ids).is_err());
+        Ok(())
+    }
     #[test]
     fn draft_review_is_explicit_including_v01_rows() {
         let check = |fields: serde_json::Value| {
@@ -339,7 +495,7 @@ mod tests {
 
     #[test]
     fn group_and_id_use_the_same_unicode_form() {
-        assert_eq!(identifier(" 한글 "), identifier("한글"));
+        assert_eq!(trim_nfc(" 한글 "), trim_nfc("한글"));
     }
 
     #[test]

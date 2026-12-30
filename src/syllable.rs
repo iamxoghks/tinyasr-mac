@@ -91,6 +91,19 @@ impl Init {
 mod tests {
     use super::*;
     #[test]
+    fn every_hangul_syllable_matches_unicode_decomposition() {
+        use unicode_normalization::UnicodeNormalization;
+        for ch in '가'..='힣' {
+            let [onset, vowel, coda] = components(ch);
+            let mut jamo = ch.nfd().map(u32::from);
+            assert_eq!(jamo.next(), Some(0x1100 + onset));
+            assert_eq!(jamo.next(), Some(0x1161 + vowel));
+            assert_eq!(jamo.next(), (coda != 0).then_some(0x11a7 + coda));
+            assert_eq!(jamo.next(), None);
+        }
+    }
+
+    #[test]
     fn decomposition_and_donor_priority_are_deterministic() -> Result<()> {
         assert_eq!(components('가'), [0, 0, 0]);
         assert_eq!(components('힣'), [18, 20, 27]);
