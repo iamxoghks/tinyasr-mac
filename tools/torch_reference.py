@@ -5,16 +5,16 @@ guard. Fetch only hashed upstream definitions, never a pickle or dataset code.
 """
 import fcntl
 import hashlib
+import os
 import re
 import resource
 import shutil
 import subprocess
-import threading
-import os
-from pathlib import Path
 import sys
+import threading
 import types
 import urllib.request
+from pathlib import Path
 
 REV = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239"
 FILES = {
@@ -54,11 +54,11 @@ def modules():
 
 
 def run():
-    import torch
-    from torch import nn
-    from safetensors.torch import load_file,save_file
     import kaldi_native_fbank as knf
     import numpy as np
+    import torch
+    from safetensors.torch import load_file, save_file
+    from torch import nn
     torch.set_num_threads(2)
     torch.manual_seed(77)
     # The model definitions import these Linux training helpers. The exercised
@@ -70,12 +70,12 @@ def run():
     sys.modules['icefall.utils'].torch_autocast = None
     os.environ.update(V5_TOK_SIZE='3072',V5_LANGS='ko',V5_OWN_PIECES='ko',
                       V5_BPE_DROPOUT='0',V5_TOK_ALIAS='')
-    from v5tok import Tokenizer
     from decoder import Decoder
     from joiner import Joiner
+    from tdt_loss import tdt_loss
+    from v5tok import Tokenizer
     from zap_subsampling import Conv2dSubsampling
     from zapformer import Zapformer
-    from tdt_loss import tdt_loss
     model = nn.Module()
     model.encoder_embed = Conv2dSubsampling(80,256)
     model.encoder = Zapformer(256,downsampling_factor=(1,2,4,2),encoder_dim=(256,384,512,384),
@@ -115,8 +115,14 @@ def run():
     token, dur = model.joiner.forward_tdt(enc[:,:,None,:],dec[:,None,:,:])
     loss = tdt_loss(token, dur, labels, t_lens, torch.tensor([len(pieces)]), 0, list(range(5)), 0.05).sum()
     loss.backward()
-    ref = dict(pcm=torch.from_numpy(pcm), features=feats, labels=labels[0].int(),
-               encoder=enc[0].detach().contiguous(),decoder=dec[0].detach().contiguous(),nll=loss.detach())
+    ref = {
+        "pcm": torch.from_numpy(pcm),
+        "features": feats,
+        "labels": labels[0].int(),
+        "encoder": enc[0].detach().contiguous(),
+        "decoder": dec[0].detach().contiguous(),
+        "nll": loss.detach(),
+    }
     for key,weight in model.named_parameters():
         if weight.grad is None or not torch.isfinite(weight.grad).all():
             raise ValueError(key)

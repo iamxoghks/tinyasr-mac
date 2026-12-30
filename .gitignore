@@ -25,6 +25,12 @@ __pycache__/
 *.m4a
 *.mp3
 *.mp4
+*.webm
+*.opus
+*.aac
+*.ogg
+*.asrcache
+.asr-*.pending
 *.srt
 *.vtt
 

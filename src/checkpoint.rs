@@ -1,6 +1,6 @@
 //! Adam-step checkpoints. Publish a new, synced payload before replacing the
 //! small pointer. Resume always writes to a fresh run, never into its source.
-use crate::{assets, export, learn::Scope, model::Weights, optim::Adam};
+use crate::{assets, export, learn::Scope, model::Weights, optim::Adam, selection::Selection};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -39,7 +39,14 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn save(&mut self, dir: &Path, signature: &str, w: &Weights, adam: &Adam) -> Result<()> {
+    pub fn save(
+        &mut self,
+        dir: &Path,
+        signature: &str,
+        w: &Weights,
+        adam: &Adam,
+        selection: &Selection,
+    ) -> Result<()> {
         ensure!(
             adam.steps > 0 && !adam.first.is_empty() && adam.first.keys().eq(adam.second.keys()),
             "incomplete Adam state"
@@ -51,11 +58,12 @@ impl Writer {
             tensors.insert(format!("first.{key}"), first.clone());
             tensors.insert(format!("second.{key}"), adam.second[key].clone());
         }
-        let metadata = HashMap::from([
+        let mut metadata = HashMap::from([
             ("format".into(), FORMAT.into()),
             ("signature".into(), signature.to_owned()),
             ("step".into(), adam.steps.to_string()),
         ]);
+        selection.save(adam.steps, &mut tensors, &mut metadata)?;
         export::save_new(&tensors, &metadata, &path)?;
         let record = Pointer {
             step: adam.steps,
@@ -74,7 +82,12 @@ impl Writer {
     }
 }
 
-pub fn load(dir: &Path, signature: &str, scope: Scope, w: &mut Weights) -> Result<Adam> {
+pub fn load(
+    dir: &Path,
+    signature: &str,
+    scope: Scope,
+    w: &mut Weights,
+) -> Result<(Adam, Selection)> {
     let pointer = dir.join("resume.json");
     ensure!(
         pointer.is_file() && !pointer.is_symlink() && pointer.metadata()?.len() <= 1024,
@@ -128,12 +141,13 @@ pub fn load(dir: &Path, signature: &str, scope: Scope, w: &mut Weights) -> Resul
             dest.insert(name.clone(), v);
         }
     }
+    let selection = Selection::load(record.step, &meta, &mut data, &restored)?;
     ensure!(
         !restored.is_empty() && data.is_empty(),
         "unexpected checkpoint keys"
     );
     w.extend(restored);
-    Ok(adam)
+    Ok((adam, selection))
 }
 
 #[cfg(test)]
@@ -163,10 +177,10 @@ mod tests {
             };
             run(&mut control, &mut adam, &gradients[..cut]);
             Writer::default()
-                .save(dir, "test", &control, &adam)
+                .save(dir, "test", &control, &adam, &Selection::default())
                 .unwrap();
             let mut resumed = named(&[0., 0.]);
-            let mut state = load(dir, "test", Scope::Joiner, &mut resumed).unwrap();
+            let (mut state,_) = load(dir, "test", Scope::Joiner, &mut resumed).unwrap();
             run(&mut control, &mut adam, &gradients[cut..]);
             run(&mut resumed, &mut state, &gradients[cut..]);
             prop_assert_eq!(state.steps, gradients.len());
@@ -205,7 +219,7 @@ mod tests {
                 std::os::unix::fs::symlink(&target, link).unwrap();
             }
             prop_assert!(export::save_checkpoint(&w, &model, "").is_err());
-            prop_assert!(Writer::default().save(dir.path(), "test", &w, &adam).is_err());
+            prop_assert!(Writer::default().save(dir.path(), "test", &w, &adam,&Selection::default()).is_err());
             prop_assert!(model.is_symlink() && state.is_symlink());
             prop_assert_eq!(fs::read(&target).ok(), data);
         }
@@ -221,13 +235,13 @@ mod tests {
         let mut writer = Writer::default();
         for i in [1., -1.] {
             adam.update(&mut w, named(&[i, 2.]), 2, 1e-3)?;
-            writer.save(dir, "same", &w, &adam)?;
+            writer.save(dir, "same", &w, &adam, &Selection::default())?;
         }
         assert!(!payload(dir, 1).exists());
         assert!(payload(dir, 2).exists());
         let mut other = named(&[0., 0.]);
         assert!(load(dir, "changed", Scope::Decoder, &mut other).is_err());
-        let mut resumed = load(dir, "same", Scope::Decoder, &mut other)?;
+        let (mut resumed, _) = load(dir, "same", Scope::Decoder, &mut other)?;
         assert_eq!(resumed.steps, 2);
         for (params, opt) in [(&mut w, &mut adam), (&mut other, &mut resumed)] {
             opt.update(params, named(&[-1., 3.]), 2, 1e-3)?;

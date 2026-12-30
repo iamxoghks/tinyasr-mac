@@ -13,6 +13,7 @@ use crate::{
     model::Weights,
     optim::{Adam, accumulate},
     qat::Qat,
+    selection::{Selection, Trial},
     syllable::Init,
     tokens::Korean,
 };
@@ -36,6 +37,9 @@ pub struct Inputs {
     /// Explicitly fill up to 9 unused rows with missing Hangul syllables seen in train
     #[arg(long, default_value = "")]
     pub syllables: String,
+    /// Reject partial overlap within train or valid, instead of warning
+    #[arg(long)]
+    pub strict_overlap: bool,
 }
 
 #[derive(Args)]
@@ -49,6 +53,9 @@ pub struct Options {
     pub scope: Scope,
     #[arg(long, default_value_t = 1)]
     pub epochs: usize,
+    /// Select by deployed validation CER every N epochs and at completion (0: last only)
+    #[arg(long, default_value_t = 1, value_name = "EPOCHS")]
+    pub eval_every: usize,
     /// Number of utterances accumulated for each Adam step
     #[arg(long, default_value_t = 4)]
     pub batch: usize,
@@ -59,6 +66,9 @@ pub struct Options {
     /// In-memory frozen encoder cache, 0 to disable (joiner/decoder only, max 512)
     #[arg(long, default_value_t = 128)]
     pub cache_mib: usize,
+    /// Opt in to private, persistent frozen features under runs/ (0..4096 MiB)
+    #[arg(long, default_value_t = 0)]
+    pub disk_cache_mib: usize,
     /// Simulate the deployed INT4/INT8 weights during training with FP32 Adam
     #[arg(long)]
     pub qat: bool,
@@ -97,6 +107,12 @@ struct Report {
     train_seconds: f64,
     trainable: usize,
     steps: usize,
+    #[serde(default)]
+    selected_step: usize,
+    #[serde(default)]
+    eval_every: usize,
+    #[serde(default)]
+    validation_history: Vec<Trial>,
     train_time_s: f64,
     #[serde(default)]
     encoder_cache: CacheStats,
@@ -125,6 +141,8 @@ pub fn check(input: &Inputs) -> Result<(Dataset, Dataset, Korean)> {
     let train = Dataset::open(&input.train, Some(&tok))?;
     let valid = Dataset::open(&input.valid, Some(&tok))?;
     train.ids.disjoint(&valid.ids)?;
+    train.check_overlaps("train", input.strict_overlap)?;
+    valid.check_overlaps("valid", input.strict_overlap)?;
     for (i, ch) in tok.extra.iter().enumerate() {
         let id = (crate::tokens::FIRST_RESERVED + i) as i32;
         ensure!(
@@ -175,6 +193,17 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
         "new syllables also need the decoder embedding, choose decoder, last or full"
     );
     let mut cache = EncoderCache::new(opt.scope, opt.cache_mib)?;
+    if opt.disk_cache_mib != 0 {
+        ensure!(
+            opt.scope < Scope::Last,
+            "only a frozen encoder supports --disk-cache-mib (joiner or decoder)"
+        );
+        cache.set_disk(crate::cache::Disk::open(
+            device,
+            opt.qat,
+            opt.disk_cache_mib,
+        )?);
+    }
     let per_epoch = train.cuts.len().div_ceil(opt.batch);
     let target = per_epoch
         .checked_mul(opt.epochs)
@@ -196,12 +225,15 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
         valid.resume_ids(),
     ))?;
     let mut w = export::load()?;
-    let mut adam = if let Some(source) = &opt.resume {
+    let (mut adam, mut selection) = if let Some(source) = &opt.resume {
         checkpoint::load(&assets::run_path(source)?, &signature, opt.scope, &mut w)?
     } else {
         opt.syllable_init.apply(&mut w, &tok)?;
-        Adam::default()
+        (Adam::default(), Selection::default())
     };
+    if opt.eval_every == 0 {
+        selection = Selection::default();
+    }
     let resumed_from_step = adam.steps;
     ensure!(
         resumed_from_step <= target,
@@ -225,6 +257,20 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
     eprintln!("{device} {:?} – {trainable} parameters", opt.scope);
     let before = scores(qat.view(&w)?.as_ref(), &train, &valid, &mut cache)?;
     eprintln!("initial nll/token {}", serde_json::to_string(&before)?);
+    // Old checkpoints may predate validation selection. Evaluate a loaded
+    // epoch boundary before moving past it if it belongs to this schedule.
+    if resumed_from_step > 0
+        && opt.eval_every > 0
+        && resumed_from_step.is_multiple_of(per_epoch)
+        && (resumed_from_step / per_epoch).is_multiple_of(opt.eval_every)
+        && selection
+            .trials
+            .last()
+            .is_none_or(|t| t.step != resumed_from_step)
+    {
+        guard.before_save()?;
+        selection.measure(&dir, resumed_from_step, (&w, opt.scope, &tok), &valid)?;
+    }
     let mut train_time_s = 0.;
     let mut rng = fastrand::Rng::with_seed(opt.seed);
     let mut order: Vec<_> = (0..train.cuts.len()).collect();
@@ -256,13 +302,20 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
                 norm,
                 memory::peak_memory()? as f64 / 1048576.
             );
+            let boundary = opt.eval_every != 0
+                && epoch.is_multiple_of(opt.eval_every)
+                && adam.steps.is_multiple_of(per_epoch);
+            if adam.steps == target || boundary {
+                guard.before_save()?;
+                selection.measure(&dir, adam.steps, (&w, opt.scope, &tok), &valid)?;
+            }
             let pause = opt.stop_after == Some(adam.steps);
             if pause
                 || (opt.save_every > 0
                     && (adam.steps.is_multiple_of(opt.save_every) || adam.steps == target))
             {
                 guard.before_save()?;
-                writer.save(&dir, &signature, &w, &adam)?;
+                writer.save(&dir, &signature, &w, &adam, &selection)?;
                 eprintln!("Saved optimizer step {}", adam.steps);
             }
             if pause {
@@ -273,30 +326,31 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
     }
     let steps = adam.steps;
     ensure!(steps == target, "incomplete training schedule");
+    if selection.trials.last().is_none_or(|t| t.step != target) {
+        guard.before_save()?;
+        selection.measure(&dir, target, (&w, opt.scope, &tok), &valid)?;
+    }
     if resumed_from_step == target && opt.save_every > 0 {
         guard.before_save()?;
-        writer.save(&dir, &signature, &w, &adam)?;
+        writer.save(&dir, &signature, &w, &adam, &selection)?;
     }
     drop(adam);
+    let winner = selection.select(&mut w, &valid)?;
+    eprintln!("Selected validation step {} of {steps}", winner.step);
     let after = scores(qat.view(&w)?.as_ref(), &train, &valid, &mut cache)?;
     drop(qat);
     let encoder_cache = cache.finish();
-    eprintln!("final nll/token {}", serde_json::to_string(&after)?);
+    eprintln!("selected nll/token {}", serde_json::to_string(&after)?);
     guard.before_save()?;
     let checkpoint = dir.join("model.safetensors");
     export::save_checkpoint(&w, &checkpoint, &extra_syllables)?;
     write_json(&dir.join("tokens.json"), &tok.pieces)?;
     let runtime = dir.join("ko.tzf.gz");
-    let (bytes, changed_runtime_tensors) = export::pack(&w, opt.scope, &tok)?;
-    ensure!(
-        changed_runtime_tensors > 0,
-        "no runtime changes survived export"
-    );
-    export::write_gzip(&runtime, &bytes)?;
-    drop((w, bytes));
+    let changed_runtime_tensors = selection.publish((&w, opt.scope, &tok), &runtime)?;
+    drop(w);
     memory::clear_cache()?;
-    let tzf_sha256 = hash_file(&runtime)?;
-    let (validation, _) = evaluate::compare(&valid, &runtime, &tzf_sha256, false, None)?;
+    let tzf_sha256 = winner.tzf_sha256;
+    let validation = winner.validation;
     eprintln!("validation {}", serde_json::to_string(&validation)?);
     let report = Report {
         experiment: format!("ko-zapformer-tdt-unpruned-mlx-{device}"),
@@ -312,6 +366,9 @@ pub fn train(opt: &Options, guard: &Guard, device: &str) -> Result<()> {
         train_seconds: train.seconds(),
         trainable,
         steps,
+        selected_step: winner.step,
+        eval_every: opt.eval_every,
+        validation_history: selection.trials,
         train_time_s,
         encoder_cache,
         qat_tensors,
@@ -345,9 +402,9 @@ fn completed(run: &str) -> Result<(PathBuf, Report)> {
     Ok((dir, report))
 }
 
-pub fn candidate(run: &str) -> Result<tinyasr::Models> {
+pub fn candidate_path(run: &str) -> Result<(PathBuf, String)> {
     let (dir, report) = completed(run)?;
-    evaluate::load_asr(&dir.join("ko.tzf.gz"), &report.tzf_sha256, 4)
+    Ok((dir.join("ko.tzf.gz"), report.tzf_sha256))
 }
 
 pub fn test(run: &str, path: &Path, show_changes: bool, hotwords: Option<&Path>) -> Result<()> {
@@ -357,6 +414,7 @@ pub fn test(run: &str, path: &Path, show_changes: bool, hotwords: Option<&Path>)
     let test = Dataset::open(path, None)?;
     report.train_ids.disjoint(&test.ids)?;
     report.valid_ids.disjoint(&test.ids)?;
+    test.check_overlaps("test", true)?;
     let hints = Hotwords::load(hotwords)?;
     let (raw, biased) = evaluate::compare(
         &test,

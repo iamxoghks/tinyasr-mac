@@ -1,6 +1,15 @@
 //! TinyASR Korean fine-tuning. No service, Python interpreter or network at runtime.
 extern crate alloc;
 mod assets;
+// Compile the same phrase acceptance rules as the pinned decoder.
+#[rustfmt::skip]
+#[allow(dead_code, clippy::all)]
+#[path="../runtime/tinyasr/src/context.rs"]
+mod context;
+mod text {
+    pub const EOU_TOKEN: u32 = 12;
+}
+mod cache;
 mod checkpoint;
 mod data;
 mod draft;
@@ -14,6 +23,7 @@ mod optim;
 #[cfg(test)]
 mod parity;
 mod qat;
+mod selection;
 mod syllable;
 mod tdt;
 mod tokens;
@@ -66,6 +76,22 @@ enum Cmd {
         #[arg(required=true,num_args=1..)]
         terms: Vec<String>,
     },
+    /// Audit an explicit local phrase file without printing its terms
+    Hotwords {
+        #[arg(long)]
+        file: PathBuf,
+        /// Also inspect the vocabulary exported by a completed run
+        #[arg(long)]
+        run: Option<String>,
+        /// Return failure if a distinct line cannot affect the decoder
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Inspect or explicitly clear saved encoder features under runs/
+    Cache {
+        #[arg(value_enum)]
+        action: cache::Action,
+    },
     /// Preflight paired audio and transcripts without loading the acoustic model
     Check(train::Inputs),
     /// Propose timestamped clips from a long WAV for manual review
@@ -98,6 +124,8 @@ fn main() -> Result<()> {
         Cmd::Vocab { terms, syllables } => tokens::Korean::load()?
             .with_syllables(&syllables)?
             .audit(&terms),
+        Cmd::Hotwords { file, run, strict } => hotwords::check(&file, run.as_deref(), strict),
+        Cmd::Cache { action } => cache::command(action),
         Cmd::Check(input) => train::check(&input).map(|_| ()),
         Cmd::Draft(options) => {
             let _guard = acquire()?;

@@ -120,12 +120,23 @@ impl Layout {
         self.bytes(n)
     }
 
-    fn tensors(&mut self, w: &Weights, scope: Option<Scope>) -> Result<(usize, Scheme)> {
+    fn tensors(&mut self, w: Option<&Weights>, scope: Option<Scope>) -> Result<(usize, Scheme)> {
         ensure!(self.bytes(4)? == b"TZF7", "expected TZF7");
+        let mut ko_shape = (None, None, None);
         for _ in 0..self.u32()? {
-            self.string()?;
-            self.u32()?;
+            let key = self.string()?;
+            let value = self.u32()?;
+            match key.as_str() {
+                "shared" => ko_shape.0 = Some(value),
+                "lang_size" => ko_shape.1 = Some(value),
+                "n_langs" => ko_shape.2 = Some(value),
+                _ => (),
+            }
         }
+        ensure!(
+            ko_shape == (Some(VOCAB), Some(0), Some(1)),
+            "expected one shared Korean vocabulary"
+        );
         for _ in 0..self.u32()? {
             self.string()?;
             self.string()?;
@@ -141,24 +152,45 @@ impl Layout {
         Ok((changed, scheme))
     }
 
-    fn tensor(&mut self, w: &Weights, scope: Option<Scope>, scheme: &mut Scheme) -> Result<usize> {
+    fn tensor(
+        &mut self,
+        w: Option<&Weights>,
+        scope: Option<Scope>,
+        scheme: &mut Scheme,
+    ) -> Result<usize> {
         let name = self.string()?;
         let kind = self.u8()?;
         let rank = self.u8()?;
         let dims = (0..rank)
             .map(|_| self.u32().map(|x| x as i32))
             .collect::<Result<Vec<_>>>()?;
-        let p = w.get(&name).context("unknown TZF parameter")?;
-        let matches = p.shape() == dims || (p.shape().is_empty() && dims == [1]);
-        ensure!(matches && kind <= 1, "incorrect tensor layout {name}");
-        let size = p.size();
+        let size = dims
+            .iter()
+            .try_fold(1usize, |size, &n| {
+                size.checked_mul(usize::try_from(n).ok()?)
+            })
+            .context("invalid dimensions")?;
+        ensure!(
+            (1..=64 << 20).contains(&size) && kind <= 1,
+            "invalid tensor"
+        );
+        let p = if let Some(weights) = w {
+            let p = weights.get(&name).context("unknown TZF parameter")?;
+            ensure!(
+                p.shape() == dims || (p.shape().is_empty() && dims == [1]),
+                "incorrect tensor layout {name}"
+            );
+            Some(p)
+        } else {
+            None
+        };
         let selected = scope.is_some_and(|s| s.trains(&name));
         if kind == 0 {
             let dest = self.aligned(4 * size)?;
             if !selected {
                 return Ok(0);
             }
-            let param = p.contiguous()?;
+            let param = p.context("missing weights")?.contiguous()?;
             let values = param.try_as_slice::<f32>()?;
             let scaled;
             let data = if name.starts_with("encoder.encoders.") && name.ends_with(".proj.weight") {
@@ -188,7 +220,7 @@ impl Layout {
             self.aligned(scales)?;
             return Ok(0);
         }
-        let param = p.contiguous()?;
+        let param = p.context("missing weights")?.contiguous()?;
         let (q, s) = quantize(param.try_as_slice::<f32>()?, quant.bits, quant.group)?;
         let changed = replace(self.aligned(codes)?, &q)?;
         let rescaled = replace(self.aligned(scales)?, &s)?;
@@ -205,8 +237,22 @@ fn replace(dest: &mut [u8], data: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+/// Read the actual deployed table, including any user-added syllables.
+pub fn deployed_pieces(bytes: Vec<u8>) -> Result<(Vec<u8>, Vec<String>)> {
+    let mut layout = Layout { bytes, cursor: 0 };
+    layout.tensors(None, None)?;
+    let pieces = (0..VOCAB)
+        .map(|_| layout.string())
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        layout.cursor == layout.bytes.len(),
+        "unexpected trailing data"
+    );
+    Ok((layout.bytes, pieces))
+}
+
 pub fn quantizers(w: &Weights) -> Result<Scheme> {
-    let (_, scheme) = Layout::open()?.tensors(w, None)?;
+    let (_, scheme) = Layout::open()?.tensors(Some(w), None)?;
     ensure!(scheme.len() == 166, "unexpected Korean quantization scheme");
     Ok(scheme)
 }
@@ -270,7 +316,7 @@ fn quantize(values: &[f32], bits: usize, group: usize) -> Result<(Vec<u8>, Vec<u
 }
 pub fn pack(w: &Weights, scope: Scope, tok: &crate::tokens::Korean) -> Result<(Vec<u8>, usize)> {
     let mut layout = Layout::open()?;
-    let (changed, _) = layout.tensors(w, Some(scope))?;
+    let (changed, _) = layout.tensors(Some(w), Some(scope))?;
     let start = layout.cursor;
     for (i, piece) in tok.pieces.iter().enumerate() {
         let original = layout.string()?;

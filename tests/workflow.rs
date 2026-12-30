@@ -76,7 +76,18 @@ fn resume_across_epoch_and_private_phrases() -> Result<()> {
         cli(d, &args, success)
     };
     train("control", &["--save-every", "0", "--cache-mib", "0"], true)?;
-    train("paused", &["--stop-after", "3", "--save-every", "2"], true)?;
+    train(
+        "paused",
+        &[
+            "--stop-after",
+            "3",
+            "--save-every",
+            "2",
+            "--disk-cache-mib",
+            "32",
+        ],
+        true,
+    )?;
     let saved = json(d, "runs/paused/resume.json")?;
     assert_eq!(saved["step"], 3);
     assert!(!d.join("runs/paused/report.json").exists());
@@ -85,7 +96,11 @@ fn resume_across_epoch_and_private_phrases() -> Result<()> {
             .contains("resume mismatch")
     );
     assert!(!d.join("runs/mismatch").exists());
-    train("continued", &["--resume", "paused"], true)?;
+    train(
+        "continued",
+        &["--resume", "paused", "--disk-cache-mib", "32"],
+        true,
+    )?;
     assert_eq!(json(d, "runs/paused/resume.json")?, saved);
     let before = json(d, "runs/control/report.json")?;
     let after = json(d, "runs/continued/report.json")?;
@@ -94,9 +109,59 @@ fn resume_across_epoch_and_private_phrases() -> Result<()> {
     assert_eq!(after["qat_tensors"], 166);
     assert_eq!(before["encoder_cache"]["hits"], 0);
     assert!(after["encoder_cache"]["hits"].as_u64().unwrap() > 0);
-    for key in ["tzf_sha256", "after", "validation"] {
+    assert_eq!(after["encoder_cache"]["disk"]["hits"], 4);
+    assert_eq!(after["encoder_cache"]["disk"]["writes"], 0);
+    assert_eq!(after["validation_history"].as_array().unwrap().len(), 2);
+    let choices = after["validation_history"].as_array().unwrap();
+    let best = choices
+        .iter()
+        .min_by_key(|r| {
+            let score = &r["validation"]["candidate"];
+            (
+                score["errors"].as_u64().unwrap(),
+                score["empty"].as_u64().unwrap(),
+                r["step"].as_u64().unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(best["step"], after["selected_step"]);
+    assert_eq!(best["tzf_sha256"], after["tzf_sha256"]);
+    for key in [
+        "tzf_sha256",
+        "after",
+        "validation",
+        "selected_step",
+        "validation_history",
+    ] {
         assert_eq!(before[key], after[key], "{key}");
     }
+    let dir = d.join("runs/.encoder-cache-v1");
+    fs::write(dir.join("unrelated"), "keep")?;
+    let status: Value = serde_json::from_str(&cli(d, &["cache", "info"], true)?)?;
+    assert_eq!(status["entries"], 4);
+    cli(d, &["cache", "clear"], true)?;
+    assert_eq!(fs::read(dir.join("unrelated"))?, b"keep");
+    assert!(d.join("runs/continued/model.safetensors").is_file());
+    let rejected = "오늘\n한국\n\n윷판\n오늘 오늘 오늘 오늘 오늘 오늘 오늘 오늘 오늘 오늘 오늘 오늘 오늘\n오늘\n";
+    fs::write(d.join("rejected.txt"), rejected)?;
+    let audit = cli(
+        d,
+        &[
+            "hotwords",
+            "--file",
+            "rejected.txt",
+            "--run",
+            "continued",
+            "--strict",
+        ],
+        false,
+    )?;
+    assert_eq!(audit.matches("zero eligible hotwords").count(), 2);
+    for reason in ["one_token", "over_12_tokens", "not_encodable"] {
+        assert!(audit.contains(reason));
+    }
+    assert!(audit.contains("\"duplicate_lines\":[6]"));
+    assert!(!audit.contains("오늘") && !audit.contains("윷판") && !audit.contains("rejected.txt"));
     let private_phrase = "바다 여행";
     fs::write(d.join("phrases.txt"), private_phrase)?;
     let test = [
@@ -128,6 +193,8 @@ fn resume_across_epoch_and_private_phrases() -> Result<()> {
         "session",
         "--pause-review",
         "suggestions.jsonl",
+        "--recover-out",
+        "recovered.jsonl",
         "--hotwords",
         "phrases.txt",
     ];
@@ -135,6 +202,11 @@ fn resume_across_epoch_and_private_phrases() -> Result<()> {
     assert!(!log.contains(private_phrase) && !log.contains("phrases.txt"));
     assert!(d.join("suggestions.jsonl").is_file());
     let text = fs::read_to_string(d.join("draft.jsonl"))?;
+    let proposal = fs::read_to_string(d.join("recovered.jsonl"))?;
+    assert!(proposal.lines().all(|line| {
+        serde_json::from_str::<Value>(line)
+            .is_ok_and(|q| q["origin"] == "draft" && q["reviewed"] == false)
+    }));
     let mut row: Value = serde_json::from_str(text.lines().next().context("empty draft")?)?;
     assert_eq!(row["origin"], "draft");
     assert_eq!(row["reviewed"], false);

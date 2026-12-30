@@ -13,6 +13,8 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
+mod overlap;
+
 pub const RATE: usize = 16000;
 pub const MAX_SECONDS: usize = 15;
 
@@ -61,7 +63,11 @@ impl Row {
             && self.duration.is_some()
             && trim_nfc(id)
                 .strip_prefix(&trim_nfc(group))
-                .and_then(|s| s.strip_prefix("-retry-").or_else(|| s.strip_prefix('-')))
+                .and_then(|s| {
+                    s.strip_prefix("-retry-")
+                        .or_else(|| s.strip_prefix("-insert-"))
+                        .or_else(|| s.strip_prefix('-'))
+                })
                 .is_some_and(|s| s.len() >= 5 && s.bytes().all(|c| c.is_ascii_digit()))
     }
 
@@ -99,10 +105,14 @@ impl Fingerprints {
             ("waveform", &self.pcm, &other.pcm),
         ] {
             let index: HashSet<_> = left.iter().collect();
-            ensure!(
-                !right.iter().any(|v| index.contains(v)),
-                "split overlap: {what}"
-            );
+            if let Some(shared) = right.iter().find(|v| index.contains(*v)) {
+                if shared.starts_with("excerpt1:") {
+                    bail!(
+                        "split overlap: shared 200 ms PCM excerpt, check shifted or re-cut recordings"
+                    )
+                }
+                bail!("split overlap: {what}");
+            }
         }
         Ok(())
     }
@@ -112,6 +122,7 @@ pub struct Dataset {
     pub cuts: Vec<Cut>,
     pub ids: Fingerprints,
     pub manifest_hash: String,
+    overlaps: Vec<(usize, usize)>,
 }
 
 fn samples(seconds: f64) -> Result<u32> {
@@ -233,6 +244,18 @@ impl Cut {
 }
 
 impl Dataset {
+    pub fn check_overlaps(&self, label: &str, strict: bool) -> Result<()> {
+        if let Some((a, b)) = self.overlaps.first() {
+            let detail = format!(
+                "{label}: overlapping cuts on lines {a} and {b} ({} detected pairs)",
+                self.overlaps.len()
+            );
+            ensure!(!strict, "{detail}");
+            eprintln!("Warning: {detail}. Check boundaries or use --strict-overlap to reject.");
+        }
+        Ok(())
+    }
+
     /// Bind checkpoints to the original per-row hashes. Additional split
     /// aliases appended below are derived entirely from these same inputs.
     pub fn resume_ids(&self) -> Fingerprints<&[String]> {
@@ -252,6 +275,7 @@ impl Dataset {
         let mut cuts = Vec::new();
         let mut names = HashSet::new();
         let mut waveforms = HashSet::new();
+        let mut partial = overlap::Index::default();
         let mut recordings = std::collections::HashMap::new();
         let manifest_hash = hash_file(path)?;
         let parent = path.parent().unwrap_or(Path::new("."));
@@ -302,6 +326,7 @@ impl Dataset {
                     recordings.insert(audio.clone(), hash_file(&audio)?);
                 }
                 let digest = &recordings[&audio];
+                partial.add(i + 1, digest, offset, &pcm);
                 if let Some(expected) = row.sha256 {
                     ensure!(digest == &expected, "WAV checksum mismatch");
                 }
@@ -337,6 +362,7 @@ impl Dataset {
         ensure!(!cuts.is_empty(), "empty input");
         ids.text.extend(text_aliases);
         ids.pcm.extend(pcm_aliases);
+        let overlaps = partial.finish(&mut ids.pcm);
         ensure!(
             hash_file(path)? == manifest_hash,
             "manifest changed during preflight"
@@ -345,6 +371,7 @@ impl Dataset {
             cuts,
             ids,
             manifest_hash,
+            overlaps,
         })
     }
     pub fn seconds(&self) -> f64 {
@@ -361,7 +388,7 @@ mod tests {
     proptest! {
         #[test]
         fn korean_keys_and_legacy_reviews(
-            name in "[가-힣]{1,10}", n in 1usize..1_000_001, retry: bool,
+            name in "[가-힣]{1,10}", n in 1usize..1_000_001, kind in 0..3u8,
             review in 0u8..4, explicit: bool, padded: bool
         ) {
             let nfd = name.nfd().collect::<String>();
@@ -369,7 +396,7 @@ mod tests {
             prop_assert_eq!(normalized(&spaced), name.clone());
             let group = if padded { format!("  {nfd} ") } else { nfd };
             prop_assert_eq!(trim_nfc(&group), name.clone());
-            let separator = if retry { "-retry-" } else { "-" };
+            let separator = ["-","-retry-","-insert-"][kind as usize];
             let mut row = serde_json::json!({
                 "id":format!("{name}{separator}{n:05}"), "group":group,
                 "audio":"clip.wav","text":"예시","duration":1,"sha256":"hash"
@@ -486,7 +513,11 @@ mod tests {
             serde_json::json!({"origin":"draft","reviewed":false})
         ));
         assert!(check(serde_json::json!({"origin":"draft","reviewed":true})));
-        for id in ["session-00001", "session-retry-00022"] {
+        for id in [
+            "session-00001",
+            "session-retry-00022",
+            "session-insert-00001",
+        ] {
             assert!(!check(
                 serde_json::json!({"group":"session","id":id,"duration":1,"sha256":"hash"})
             ));

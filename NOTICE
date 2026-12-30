@@ -34,9 +34,13 @@ weight-only quantization-aware training using the deployment layout,
 Korean syllable initialization, resumable Adam state and local inference
 options. Further changes reuse lag tables, group repeated decoder indices
 for the backward pass and share quantization arithmetic with export.
+Version 0.3 adds optional draft recovery, cross-run frozen features,
+partial-overlap checks, deployed-vocabulary diagnostics and validation
+selection while preserving the last optimizer step separately.
 The upstream Python files are not bundled.
 
-The separate upstream Rust engine and its filterbank are fetched at setup.
+The separate upstream Rust engine is fetched at setup. The filterbank and
+context graph are compiled directly from that pinned source.
 https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84
 
 Optional reproduction data comes from Google FLEURS (ko_kr), CC BY 4.0.

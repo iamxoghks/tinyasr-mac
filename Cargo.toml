@@ -1,6 +1,6 @@
 [package]
 name = "tinyasr-mac"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.93"
 publish = false
@@ -25,10 +25,10 @@ sha2 = { version = "0.10", features = ["asm"] }
 strsim = "0.11"
 unicode-normalization = "0.1"
 tinyasr = { path = "runtime/tinyasr" }
+tempfile = "3"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
-tempfile = "3"
 
 # The matching upstream filterbank uses the std math path.
 [features]

@@ -18,14 +18,14 @@ fn distance(reference: &str, decoded: &str) -> usize {
         strsim::levenshtein(reference, decoded)
     }
 }
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Score {
     pub errors: usize,
     pub characters: usize,
     pub cer_percent: f64,
     pub empty: usize,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Comparison {
     pub cuts: usize,
     pub seconds: f64,
@@ -38,8 +38,25 @@ pub struct Comparison {
     pub worse: usize,
 }
 
-pub fn load_asr(path: &Path, sha: &str, threads: usize) -> Result<Models> {
+pub fn load_asr(
+    path: &Path,
+    sha: &str,
+    threads: usize,
+    hints: Option<&Hotwords>,
+) -> Result<Models> {
     let asr = assets::inflated(path, sha, 64 << 20)?;
+    let asr = if let Some(words) = hints.filter(|h| !h.is_empty()) {
+        let (data, pieces) = crate::export::deployed_pieces(asr)?;
+        let label = if path == Path::new(TZF) {
+            "base"
+        } else {
+            "candidate"
+        };
+        eprintln!("hotwords {}", words.audit(&pieces, label));
+        data
+    } else {
+        asr
+    };
     let vad = assets::inflated(Path::new(VAD), VAD_HASH, 8 << 20)?;
     let mut model = Models::load(Files {
         asr: &asr,
@@ -77,7 +94,7 @@ pub fn compare(
         .num_threads(4 / threads)
         .build()?;
     let decode = |path: &Path, sha: &str| -> Result<_> {
-        let model = load_asr(path, sha, threads)?;
+        let model = load_asr(path, sha, threads, hints)?;
         let run = |hints: &Hotwords| -> Result<Vec<_>> {
             data.cuts
                 .par_iter()

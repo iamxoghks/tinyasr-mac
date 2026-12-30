@@ -44,6 +44,10 @@ fn available(vm: &str) -> Result<u64> {
     Ok(count * page)
 }
 
+pub fn cache_budget() -> Result<usize> {
+    Ok(disk()?.saturating_sub(41 * GIB) as usize)
+}
+
 fn disk() -> Result<u64> {
     let data = query("/bin/df", &["-Pk", "."])?;
     Ok(data

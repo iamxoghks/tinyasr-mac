@@ -1,5 +1,5 @@
 //! A second opinion for otherwise uncovered speech. Never overwrite the draft.
-use super::{Span, cut_id, parts};
+use super::{Span, cut_id, parts, recovery::Recovery};
 use crate::{
     assets,
     data::{self, RATE},
@@ -101,19 +101,27 @@ fn windows(flags: &[bool], clips: &[Span], total: usize) -> Vec<(usize, usize)> 
         .collect()
 }
 
-pub(super) fn alternatives(
+pub(super) fn alternatives<'a>(
     windows: &[(usize, usize)],
     audio: &Path,
     model: &Models,
     hints: &Hotwords,
-    clips: &[Span],
-    group: &str,
-) -> Result<Vec<u8>> {
+    clips: &'a [Span],
+    group: &'a str,
+) -> Result<(Vec<u8>, Recovery<'a>)> {
+    let mut recovery = Recovery::new(clips, group);
     let mut out = Vec::new();
     for &(a, b) in windows {
         let pcm = data::read_window(audio, a.try_into()?, Some(b - a))?;
         let mut text = String::new();
+        let mut times = Vec::new();
+        let sample = |t: f32| a + ((f64::from(t) * RATE as f64).round() as usize).min(b - a);
         for word in hints.words(model, &pcm)? {
+            let span = (sample(word.start), sample(word.end));
+            times.extend(std::iter::repeat_n(
+                span,
+                data::normalized(&word.text).chars().count(),
+            ));
             if !word.join && !text.is_empty() {
                 text.push(' ');
             }
@@ -127,18 +135,19 @@ pub(super) fn alternatives(
             .take_while(|(_, c)| c.start < b)
             .map(|(i, c)| cut_id(group, i, c))
             .collect();
+        let decision = recovery.propose(a, b, &text, first..first + ids.len(), &times);
         // Deliberately not a training manifest. Even an empty decode merits a listen.
         serde_json::to_writer(
             &mut out,
             &serde_json::json!({
-                "kind":"pause_review", "draft_ids":ids, "alternative":text,
+                "kind":"pause_review", "proposal":decision, "draft_ids":ids, "alternative":text,
                 "start":a as f64 / RATE as f64, "duration":(b-a) as f64 / RATE as f64,
                 "reviewed":false,
             }),
         )?;
         out.push(b'\n');
     }
-    Ok(out)
+    Ok((out, recovery))
 }
 
 #[cfg(test)]

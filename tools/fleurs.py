@@ -4,12 +4,13 @@ Select the first eligible short excerpts in archive order, at most one per
 sentence id. Stream only the beginning of each archive. Verify the aggregate
 manifest, which also pins the SHA-256 of every selected WAV. No tar extraction.
 """
+import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
 import tarfile
 import urllib.request
+from pathlib import Path
 
 OUT = Path("runtime/fleurs")
 REV = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
@@ -69,7 +70,10 @@ def prepare(split, count, tsv_hash, list_hash):
             audio = archive.extractfile(member).read()
             seen.add(row[0])
             clips[name] = audio
-            kept.append(dict(id=split + "-" + row[0], text=row[2], audio=name, sha256=digest(audio)))
+            kept.append({
+                "id": split + "-" + row[0], "text": row[2],
+                "audio": name, "sha256": digest(audio),
+            })
             if len(kept) == count:
                 break
     payload = "".join(json.dumps(v, ensure_ascii=False) + "\n" for v in kept).encode()
@@ -81,7 +85,15 @@ def prepare(split, count, tsv_hash, list_hash):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--train-dev-only", action="store_true",
+        help="skip downloading and opening the final test split",
+    )
+    args = parser.parse_args()
     OUT.mkdir(exist_ok=True, parents=True)
     for split, spec in SPLITS.items():
+        if args.train_dev_only and split == "test":
+            continue
         prepare(split, *spec)
         print(f"{split} {spec[0]} recordings checked")

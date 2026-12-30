@@ -88,11 +88,10 @@ fn backward(
     Ok(dx)
 }
 
-pub fn features(cut: &Cut) -> Result<Array> {
+fn features(pcm: &[f32]) -> Result<Array> {
     static FILTER: std::sync::LazyLock<Fbank> = std::sync::LazyLock::new(Fbank::new);
-    let pcm = cut.samples()?;
     let t = Fbank::num_frames(pcm.len());
-    let f = FILTER.frames(&pcm, 0, t);
+    let f = FILTER.frames(pcm, 0, t);
     Ok(Array::from_slice(&f, &[t as i32, 80]))
 }
 
@@ -111,12 +110,13 @@ struct EncoderTrace {
     length: i32,
 }
 
-/// The cache is owned by a single run and a single encoder (including QAT mode).
-/// Admission stops at the byte cap. There is no cache file or cross-run reuse.
+/// In-memory entries last for one run. Optional persistent entries use a
+/// device-, revision-, PCM- and QAT-specific namespace.
 #[derive(Default)]
 pub struct EncoderCache {
     values: std::collections::HashMap<String, Array>,
     stats: CacheStats,
+    disk: Option<crate::cache::Disk>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -125,10 +125,17 @@ pub struct CacheStats {
     pub used_bytes: usize,
     pub hits: usize,
     pub misses: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<crate::cache::Stats>,
 }
 
 impl EncoderCache {
-    pub fn finish(self) -> CacheStats {
+    pub fn set_disk(&mut self, disk: crate::cache::Disk) {
+        self.disk = Some(disk);
+    }
+
+    pub fn finish(mut self) -> CacheStats {
+        self.stats.disk = self.disk.map(|d| d.stats);
         self.stats
     }
 
@@ -148,7 +155,19 @@ impl EncoderCache {
             self.stats.hits += 1;
             return Forward::from_encoder(w, encoded.clone(), &cut.tokens, None);
         }
-        let pass = Forward::new(w, features(cut)?, &cut.tokens)?;
+        let pcm = cut.samples()?;
+        let frames = ((Fbank::num_frames(pcm.len()) - 7) / 2).div_ceil(2);
+        let pass = if let Some(disk) = &mut self.disk {
+            if let Some(enc) = disk.get(&cut.pcm_hash, frames)? {
+                Forward::from_encoder(w, enc, &cut.tokens, None)?
+            } else {
+                let f = Forward::new(w, features(&pcm)?, &cut.tokens)?;
+                disk.put(&cut.pcm_hash, frames, &f.encoder)?;
+                f
+            }
+        } else {
+            Forward::new(w, features(&pcm)?, &cut.tokens)?
+        };
         self.stats.misses += 1;
         let bytes = pass.encoder.size() * pass.encoder.item_size();
         if bytes <= self.stats.limit_bytes - self.stats.used_bytes {

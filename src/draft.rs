@@ -1,6 +1,6 @@
 //! Turn a recording into a review queue. Never treat predictions as gold text.
 use crate::{
-    assets::{self, hash_file, write_new},
+    assets::{self, hash_file},
     data::{self, MAX_SECONDS, RATE},
     evaluate,
     hotwords::Hotwords,
@@ -11,7 +11,9 @@ use clap::Args;
 use std::path::{Path, PathBuf};
 use tinyasr::Word;
 
+mod outputs;
 mod pauses;
+mod recovery;
 
 #[derive(Args)]
 pub struct Options {
@@ -33,8 +35,12 @@ pub struct Options {
     /// Write separate suggestions for uncovered speech, without changing the draft
     #[arg(long, value_name = "JSONL")]
     pause_review: Option<PathBuf>,
+    /// New, unreviewed manifest with conservative recovery proposals
+    #[arg(long, value_name = "JSONL", requires = "pause_review")]
+    recover_out: Option<PathBuf>,
 }
 
+#[derive(Clone)]
 struct Span {
     start: usize,
     end: usize,
@@ -185,18 +191,21 @@ pub fn draft(opt: &Options) -> Result<()> {
     let audio = data::local_wav(&opt.audio)?;
     let out = destination(&opt.out)?;
     let sidecar = opt.pause_review.as_deref().map(destination).transpose()?;
-    ensure!(sidecar.as_ref() != Some(&out), "use distinct output files");
-    let parent = out.parent().context("missing output parent")?;
+    let proposed = opt.recover_out.as_deref().map(destination).transpose()?;
+    let paths = [Some(&out), sidecar.as_ref(), proposed.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::as_path)
+        .collect::<Vec<_>>();
+    let outputs = outputs::Outputs::prepare(&paths)?;
     let hints = Hotwords::load(opt.hotwords.as_deref())?;
-    let source = audio
-        .strip_prefix(parent)
-        .unwrap_or(&audio)
-        .to_str()
-        .context("audio path must be UTF-8")?;
     let digest = hash_file(&audio)?;
     let model = match &opt.run {
-        Some(run) => train::candidate(run)?,
-        None => evaluate::load_asr(Path::new(assets::TZF), assets::TZF_HASH, 4)?,
+        Some(run) => {
+            let (path, sha) = train::candidate_path(run)?;
+            evaluate::load_asr(&path, &sha, 4, Some(&hints))?
+        }
+        None => evaluate::load_asr(Path::new(assets::TZF), assets::TZF_HASH, 4, Some(&hints))?,
     };
     let mut tx = hints.stream(&model)?;
     let mut review = sidecar.as_ref().map(|_| pauses::Scan::new()).transpose()?;
@@ -217,26 +226,67 @@ pub fn draft(opt: &Options) -> Result<()> {
     };
     let windows = review.map(|s| s.windows(&clips, total)).unwrap_or_default();
     retry_gaps(&audio, &model, &hints, &mut clips, total)?;
-    let suggestions = pauses::alternatives(&windows, &audio, &model, &hints, &clips, &group)?;
+    let (suggestions, recovery) =
+        pauses::alternatives(&windows, &audio, &model, &hints, &clips, &group)?;
     assets::verify(&audio, &digest)?;
-    let mut bytes = Vec::new();
-    for (i, clip) in clips.iter().enumerate() {
-        serde_json::to_writer(
-            &mut bytes,
-            &serde_json::json!({
-                "id":cut_id(&group, i, clip), "group":group, "origin":"draft",
-                "audio":source, "sha256":digest, "reviewed":false,
-                "start":clip.start as f64 / RATE as f64,
-                "duration":(clip.end - clip.start) as f64 / RATE as f64,
-                "text":clip.text,
-            }),
-        )?;
-        bytes.push(b'\n');
+    let manifest = |path: &Path, rows: Vec<(String, &Span)>| -> Result<Vec<u8>> {
+        let parent = path.parent().context("missing output parent")?;
+        let source = audio
+            .strip_prefix(parent)
+            .unwrap_or(&audio)
+            .to_str()
+            .context("audio path must be UTF-8")?;
+        let mut bytes = Vec::new();
+        let mut previous = 0;
+        for (id, clip) in rows {
+            ensure!(
+                clip.start >= previous
+                    && clip.end <= total
+                    && (RATE / 4..=MAX_SECONDS * RATE)
+                        .contains(&clip.end.saturating_sub(clip.start)),
+                "invalid proposed timing; no output was published"
+            );
+            previous = clip.end;
+            serde_json::to_writer(
+                &mut bytes,
+                &serde_json::json!({
+                    "id":id, "group":group, "origin":"draft",
+                    "audio":source, "sha256":digest, "reviewed":false,
+                    "start":clip.start as f64 / RATE as f64,
+                    "duration":(clip.end - clip.start) as f64 / RATE as f64,
+                    "text":clip.text,
+                }),
+            )?;
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
+    };
+    let bytes = manifest(
+        &out,
+        clips
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (cut_id(&group, i, c), c))
+            .collect(),
+    )?;
+    let proposed = proposed
+        .as_deref()
+        .map(|path| manifest(path, recovery.rows()?))
+        .transpose()?;
+    let mut data = vec![bytes.as_slice()];
+    if sidecar.is_some() {
+        data.push(&suggestions);
     }
-    write_new(&out, &bytes)?;
-    if let Some(path) = sidecar {
-        write_new(&path, &suggestions)?;
-        eprintln!("{} speech windows for separate review.", windows.len());
+    if let Some(proposal) = &proposed {
+        data.push(proposal);
+    }
+    outputs.publish(&data)?;
+    if sidecar.is_some() {
+        eprintln!(
+            "{} speech windows for separate review, {} proposed repairs. Check timing and text.",
+            windows.len(),
+            recovery.changes
+        );
     }
     eprintln!(
         "{} draft cuts from {:.2}s. Check wording and boundaries before setting reviewed to true.",
