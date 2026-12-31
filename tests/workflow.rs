@@ -191,6 +191,9 @@ fn resume_across_epoch_and_private_phrases() -> Result<()> {
         "draft.jsonl",
         "--group",
         "session",
+        "--conversation",
+        "--beam",
+        "8",
         "--pause-review",
         "suggestions.jsonl",
         "--recover-out",
@@ -226,5 +229,29 @@ fn resume_across_epoch_and_private_phrases() -> Result<()> {
         )?
         .contains("unreviewed draft")
     );
+    Ok(())
+}
+
+#[test]
+fn conversation_requires_review_and_a_bounded_beam_before_audio_is_opened() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let base = [
+        "draft",
+        "--group",
+        "sample",
+        "--audio",
+        "unavailable.wav",
+        "--out",
+        "new.jsonl",
+    ];
+    for (extra, error) in [
+        (vec!["--conversation"], "--pause-review"),
+        (vec!["--beam", "1"], "--beam"),
+        (vec!["--beam", "9"], "--beam"),
+    ] {
+        let args = [base.to_vec(), extra].concat();
+        assert!(cli(dir.path(), &args, false)?.contains(error));
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+    }
     Ok(())
 }

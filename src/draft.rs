@@ -14,6 +14,7 @@ use tinyasr::Word;
 mod outputs;
 mod pauses;
 mod recovery;
+mod turns;
 
 #[derive(Args)]
 pub struct Options {
@@ -32,12 +33,35 @@ pub struct Options {
     /// Local UTF-8 file of up to 64 phrases, one per line
     #[arg(long, value_name = "FILE")]
     hotwords: Option<PathBuf>,
+    /// Beam width for the entire draft, including independent re-decodes
+    #[arg(long, default_value_t = tinyasr::DEFAULT_BEAM as u8, value_parser = clap::value_parser!(u8).range(2..=8))]
+    beam: u8,
+    /// Review short turns and verify proposals with varying audio context
+    #[arg(long, requires = "pause_review")]
+    conversation: bool,
     /// Write separate suggestions for uncovered speech, without changing the draft
     #[arg(long, value_name = "JSONL")]
     pause_review: Option<PathBuf>,
     /// New, unreviewed manifest with conservative recovery proposals
     #[arg(long, value_name = "JSONL", requires = "pause_review")]
     recover_out: Option<PathBuf>,
+}
+
+struct Decoder<'a> {
+    model: &'a tinyasr::Models,
+    hints: &'a Hotwords,
+    beam: usize,
+}
+
+impl<'a> Decoder<'a> {
+    fn stream(&self) -> Result<tinyasr::Transcription<'a>> {
+        self.hints.stream(self.model, self.beam)
+    }
+
+    // A separate stream resets both VAD and decoder state at every new window.
+    fn words(&self, pcm: &[f32]) -> Result<impl Iterator<Item = Word> + 'a> {
+        self.hints.words(self.model, pcm, self.beam)
+    }
 }
 
 #[derive(Clone)]
@@ -131,8 +155,7 @@ fn gaps(clips: &[Span], total: usize) -> Vec<(usize, usize)> {
 /// original samples and flag these rows separately for review.
 fn retry_gaps(
     audio: &Path,
-    model: &tinyasr::Models,
-    hints: &Hotwords,
+    decoder: &Decoder<'_>,
     clips: &mut Vec<Span>,
     total: usize,
 ) -> Result<()> {
@@ -141,7 +164,7 @@ fn retry_gaps(
         if !pcm.iter().any(|v| v.abs() > 1e-5) {
             continue;
         }
-        let words: Vec<_> = hints.words(model, &pcm)?.collect();
+        let words: Vec<_> = decoder.words(&pcm)?.collect();
         if !words.is_empty() {
             for mut clip in segments(&words, b - a)? {
                 clip.start += a;
@@ -207,7 +230,12 @@ pub fn draft(opt: &Options) -> Result<()> {
         }
         None => evaluate::load_asr(Path::new(assets::TZF), assets::TZF_HASH, 4, Some(&hints))?,
     };
-    let mut tx = hints.stream(&model)?;
+    let decoder = Decoder {
+        model: &model,
+        hints: &hints,
+        beam: opt.beam.into(),
+    };
+    let mut tx = decoder.stream()?;
     let mut review = sidecar.as_ref().map(|_| pauses::Scan::new()).transpose()?;
     let mut words = Vec::new();
     let total = data::stream_wav(&audio, |pcm| {
@@ -224,10 +252,19 @@ pub fn draft(opt: &Options) -> Result<()> {
     } else {
         segments(&words, total)?
     };
-    let windows = review.map(|s| s.windows(&clips, total)).unwrap_or_default();
-    retry_gaps(&audio, &model, &hints, &mut clips, total)?;
-    let (suggestions, recovery) =
-        pauses::alternatives(&windows, &audio, &model, &hints, &clips, &group)?;
+    let windows = review
+        .map(|s| s.windows(&clips, total, opt.conversation))
+        .unwrap_or_default();
+    retry_gaps(&audio, &decoder, &mut clips, total)?;
+    let (suggestions, recovery) = pauses::alternatives(
+        &windows,
+        &audio,
+        &decoder,
+        &clips,
+        &group,
+        total,
+        opt.conversation,
+    )?;
     assets::verify(&audio, &digest)?;
     let manifest = |path: &Path, rows: Vec<(String, &Span)>| -> Result<Vec<u8>> {
         let parent = path.parent().context("missing output parent")?;

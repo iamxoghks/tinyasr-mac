@@ -157,9 +157,8 @@ impl Hotwords {
         serde_json::json!({"model":label,"distinct":self.phrases.len(),"eligible":eligible,"ignored":skipped.len(),"skipped":skipped,"duplicate_lines":self.duplicate_lines})
     }
 
-    pub fn stream<'m>(&self, model: &'m Models) -> Result<Transcription<'m>> {
-        let mut tx =
-            Transcription::new(model, "ko", tinyasr::DEFAULT_BEAM).map_err(anyhow::Error::msg)?;
+    pub fn stream<'m>(&self, model: &'m Models, beam: usize) -> Result<Transcription<'m>> {
+        let mut tx = Transcription::new(model, "ko", beam).map_err(anyhow::Error::msg)?;
         if !self.phrases.is_empty() {
             let phrases: Vec<&str> = self.phrases.iter().map(String::as_str).collect();
             tx.set_context_phrases(&phrases, tinyasr::DEFAULT_CONTEXT_SCORE);
@@ -171,8 +170,9 @@ impl Hotwords {
         &self,
         model: &'a Models,
         pcm: &[f32],
+        beam: usize,
     ) -> Result<impl Iterator<Item = tinyasr::Word> + 'a> {
-        let mut stream = self.stream(model)?;
+        let mut stream = self.stream(model, beam)?;
         stream.push(pcm);
         stream.finish();
         Ok(stream.flatten())

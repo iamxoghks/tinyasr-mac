@@ -99,7 +99,7 @@ pub fn compare(
             data.cuts
                 .par_iter()
                 .map(|cut| {
-                    let words = hints.words(&model, &cut.samples()?)?;
+                    let words = hints.words(&model, &cut.samples()?, tinyasr::DEFAULT_BEAM)?;
                     Ok(normalized(&words.map(|w| w.text).collect::<String>()))
                 })
                 .collect()

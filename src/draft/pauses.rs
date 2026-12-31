@@ -1,15 +1,11 @@
 //! A second opinion for otherwise uncovered speech. Never overwrite the draft.
-use super::{Span, cut_id, parts, recovery::Recovery};
-use crate::{
-    assets,
-    data::{self, RATE},
-    hotwords::Hotwords,
-};
+use super::{Decoder, Span, cut_id, parts, recovery::Recovery, turns};
+use crate::{assets, data::RATE};
 use anyhow::Result;
 use std::path::Path;
-use tinyasr::{Models, Vad, VadState};
+use tinyasr::{Vad, VadState};
 
-const CHUNK: usize = 512;
+pub(super) const CHUNK: usize = 512;
 const BREAK: usize = 25; // 800 ms
 const MISSED: usize = 10; // 320 ms
 
@@ -41,18 +37,77 @@ impl Scan {
         self.pending.drain(..self.pending.len() / CHUNK * CHUNK);
     }
 
-    pub fn windows(mut self, clips: &[Span], total: usize) -> Vec<(usize, usize)> {
+    pub fn windows(mut self, clips: &[Span], total: usize, conversation: bool) -> Vec<Window> {
         if !self.pending.is_empty() {
             let pad = CHUNK - self.pending.len();
             self.push(&vec![0.; pad]);
         }
-        windows(&self.flags, clips, total)
+        review_windows(&self.flags, clips, total, conversation)
     }
 }
 
-fn windows(flags: &[bool], clips: &[Span], total: usize) -> Vec<(usize, usize)> {
-    // Find pauses without relying on ASR timestamps. At most 400 ms of padding on
-    // each side, so adjacent windows cannot overlap. Split very long turns evenly.
+#[derive(Debug, Copy, Clone)]
+pub(super) struct Window {
+    start: usize,
+    end: usize,
+    short: bool,
+}
+
+// The short-turn pass only adds disjoint windows. Pauses are evidence for
+// a new acoustic context, not for a particular speaker identity.
+fn review_windows(flags: &[bool], clips: &[Span], total: usize, conversation: bool) -> Vec<Window> {
+    let mut out = windows(flags, clips, total)
+        .into_iter()
+        .map(|(start, end)| Window {
+            start,
+            end,
+            short: false,
+        })
+        .collect::<Vec<_>>();
+    if !conversation {
+        return out;
+    }
+    const TURN_BREAK: usize = 16; // 512 ms
+    const SHORT_MISSED: usize = 5; // 160 ms
+    let mut extra = Vec::new();
+    for (first, last) in runs(flags, TURN_BREAK) {
+        if (last - first) * CHUNK > 2 * RATE {
+            continue;
+        }
+        let start = (first * CHUNK).saturating_sub(RATE / 4);
+        let end = (last * CHUNK + RATE / 4).min(total);
+        let i = out.partition_point(|w| w.end <= start);
+        if out.get(i).is_some_and(|w| w.start < end) {
+            continue;
+        }
+        if missed(flags, clips, first, last.min(total / CHUNK), SHORT_MISSED) {
+            extra.push(Window {
+                start,
+                end,
+                short: true,
+            });
+        }
+    }
+    out.extend(extra);
+    out.sort_unstable_by_key(|w| w.start);
+    out
+}
+
+fn missed(flags: &[bool], clips: &[Span], lo: usize, hi: usize, need: usize) -> bool {
+    let mut next = clips.partition_point(|c| c.end <= lo * CHUNK + CHUNK / 2);
+    let mut missing = 0;
+    (lo..hi).any(|i| {
+        let center = i * CHUNK + CHUNK / 2;
+        while next < clips.len() && clips[next].end <= center {
+            next += 1;
+        }
+        let covered = clips.get(next).is_some_and(|c| c.start <= center);
+        missing = if flags[i] && !covered { missing + 1 } else { 0 };
+        missing == need
+    })
+}
+
+fn runs(flags: &[bool], gap: usize) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut start = None;
     let mut end = 0;
@@ -60,7 +115,7 @@ fn windows(flags: &[bool], clips: &[Span], total: usize) -> Vec<(usize, usize)> 
         if !voice {
             continue;
         }
-        if i >= end + BREAK
+        if i >= end + gap
             && let Some(a) = start.take()
         {
             spans.push((a, end));
@@ -71,6 +126,13 @@ fn windows(flags: &[bool], clips: &[Span], total: usize) -> Vec<(usize, usize)> 
     if let Some(a) = start {
         spans.push((a, end));
     }
+    spans
+}
+
+fn windows(flags: &[bool], clips: &[Span], total: usize) -> Vec<(usize, usize)> {
+    // Find pauses without relying on ASR timestamps. At most 400 ms of padding on
+    // each side, so adjacent windows cannot overlap. Split very long turns evenly.
+    let spans = runs(flags, BREAK);
     // A run can cross a cut. Inspect nine extra centers on each side. Any
     // ten consecutive hits must then include a center inside this window.
     let index = |x: usize| x.saturating_sub(CHUNK / 2).div_ceil(CHUNK);
@@ -86,47 +148,34 @@ fn windows(flags: &[bool], clips: &[Span], total: usize) -> Vec<(usize, usize)> 
         .filter(|&(a, b)| {
             let lo = index(a).saturating_sub(MISSED - 1);
             let hi = (index(b) + MISSED - 1).min(total / CHUNK);
-            let mut next = clips.partition_point(|c| c.end <= lo * CHUNK + CHUNK / 2);
-            let mut missing = 0;
-            (lo..hi).any(|i| {
-                let center = i * CHUNK + CHUNK / 2;
-                while next < clips.len() && clips[next].end <= center {
-                    next += 1;
-                }
-                let covered = clips.get(next).is_some_and(|c| c.start <= center);
-                missing = if flags[i] && !covered { missing + 1 } else { 0 };
-                missing == MISSED
-            })
+            missed(flags, clips, lo, hi, MISSED)
         })
         .collect()
 }
 
 pub(super) fn alternatives<'a>(
-    windows: &[(usize, usize)],
+    windows: &[Window],
     audio: &Path,
-    model: &Models,
-    hints: &Hotwords,
+    decoder: &Decoder<'_>,
     clips: &'a [Span],
     group: &'a str,
+    total: usize,
+    conversation: bool,
 ) -> Result<(Vec<u8>, Recovery<'a>)> {
+    let reader = turns::Reader {
+        audio,
+        decoder,
+        total,
+    };
     let mut recovery = Recovery::new(clips, group);
     let mut out = Vec::new();
-    for &(a, b) in windows {
-        let pcm = data::read_window(audio, a.try_into()?, Some(b - a))?;
-        let mut text = String::new();
-        let mut times = Vec::new();
-        let sample = |t: f32| a + ((f64::from(t) * RATE as f64).round() as usize).min(b - a);
-        for word in hints.words(model, &pcm)? {
-            let span = (sample(word.start), sample(word.end));
-            times.extend(std::iter::repeat_n(
-                span,
-                data::normalized(&word.text).chars().count(),
-            ));
-            if !word.join && !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(&word.text);
-        }
+    for &Window {
+        start: a,
+        end: b,
+        short,
+    } in windows
+    {
+        let main = reader.read((a, b), (a, b))?;
         let first = clips.partition_point(|c| c.end <= a);
         let ids: Vec<_> = clips
             .iter()
@@ -135,16 +184,31 @@ pub(super) fn alternatives<'a>(
             .take_while(|(_, c)| c.start < b)
             .map(|(i, c)| cut_id(group, i, c))
             .collect();
-        let decision = recovery.propose(a, b, &text, first..first + ids.len(), &times);
+        let plan = recovery.plan(
+            a,
+            b,
+            &main.text,
+            first..first + ids.len(),
+            &main.times,
+            conversation,
+        );
+        let (plan, evidence) = if conversation {
+            let (plan, ev) = reader.confirm(plan, (a, b), short, &main)?;
+            (plan, Some(ev))
+        } else {
+            (plan, None)
+        };
+        let decision = recovery.apply(plan);
         // Deliberately not a training manifest. Even an empty decode merits a listen.
-        serde_json::to_writer(
-            &mut out,
-            &serde_json::json!({
-                "kind":"pause_review", "proposal":decision, "draft_ids":ids, "alternative":text,
-                "start":a as f64 / RATE as f64, "duration":(b-a) as f64 / RATE as f64,
-                "reviewed":false,
-            }),
-        )?;
+        let mut row = serde_json::json!({
+            "kind":"pause_review", "proposal":decision, "draft_ids":ids, "alternative":main.text,
+            "start":a as f64 / RATE as f64, "duration":(b-a) as f64 / RATE as f64,
+            "reviewed":false,
+        });
+        if let Some(evidence) = evidence {
+            row["evidence"] = serde_json::to_value(evidence)?;
+        }
+        serde_json::to_writer(&mut out, &row)?;
         out.push(b'\n');
     }
     Ok((out, recovery))
@@ -269,5 +333,58 @@ mod tests {
                 .all(|&(a, b)| b <= total && (RATE / 4..=12 * RATE).contains(&(b - a)))
         );
         assert!(windows(&[false; 200], &[], 200 * CHUNK).is_empty());
+    }
+
+    #[test]
+    fn short_uncovered_bursts_need_five_frames_and_a_clear_pause() {
+        let mut flags = vec![false; 260];
+        flags[0..4].fill(true);
+        flags[20..25].fill(true);
+        flags[41..46].fill(true);
+        flags[80..115].fill(true);
+        flags[145..150].fill(true);
+        flags[231..236].fill(true);
+        let clips = [Span {
+            start: 145 * CHUNK,
+            end: 150 * CHUNK,
+            text: "가".into(),
+            retry: false,
+        }];
+        let total = flags.len() * CHUNK;
+        let normal = review_windows(&flags, &clips, total, false);
+        assert_eq!(normal.len(), 1);
+        let all = review_windows(&flags, &clips, total, true);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all.iter().filter(|w| w.short).count(), 3);
+        assert!(all.windows(2).all(|pair| pair[0].end <= pair[1].start));
+        assert!(
+            all.iter()
+                .all(|w| w.end <= total && w.end - w.start >= RATE / 4)
+        );
+        assert!(
+            all.iter()
+                .any(|w| w.start == normal[0].start && w.end == normal[0].end && !w.short)
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn added_turns_respect_existing_windows_and_partial_last_frames(
+            frames in 8usize..2500, tail in 0usize..CHUNK, seed in any::<u64>()
+        ) {
+            let total = (frames * CHUNK - tail).max(RATE/4);
+            let mut rng=fastrand::Rng::with_seed(seed);
+            let mut flags=vec![false;frames];
+            let mut i=0;
+            while i<frames {
+                let j=(i+rng.usize(1..=65)).min(frames);
+                flags[i..j].fill(true);
+                i=j+rng.usize(0..=31);
+            }
+            let out=review_windows(&flags,&[],total,true);
+            prop_assert!(out.iter().all(|w| w.end<=total && (RATE/4..=12*RATE).contains(&(w.end-w.start))));
+            prop_assert!(out.windows(2).all(|p|p[0].end<=p[1].start));
+            prop_assert_eq!(out.iter().filter(|w|!w.short).map(|w|(w.start,w.end)).collect::<Vec<_>>(), windows(&flags,&[],total));
+        }
     }
 }
