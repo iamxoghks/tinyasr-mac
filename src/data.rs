@@ -197,12 +197,12 @@ fn read_segment(audio: &Path, offset: u32, count: Option<usize>) -> Result<Vec<f
 }
 
 /// The draft pass may read a long recording. Do not keep its PCM in memory.
-pub fn stream_wav(audio: &Path, mut push: impl FnMut(&[f32])) -> Result<usize> {
+pub fn stream_wav(audio: &Path, mut push: impl FnMut(Vec<f32>) -> Result<()>) -> Result<usize> {
     let mut wav = open_wav(audio)?;
     let total = wav.duration() as usize;
     ensure!(total >= RATE / 4, "audio too short");
     for start in (0..total).step_by(2 * RATE) {
-        push(&read_pcm(&mut wav, (total - start).min(2 * RATE))?);
+        push(read_pcm(&mut wav, (total - start).min(2 * RATE))?)?;
     }
     Ok(total)
 }
@@ -560,7 +560,11 @@ mod tests {
         assert_eq!(ds.cuts[0].samples().unwrap(), vec![0.5; 4000]);
         let mut pcm = Vec::new();
         assert_eq!(
-            stream_wav(&wav, |chunk| pcm.extend_from_slice(chunk)).unwrap(),
+            stream_wav(&wav, |chunk| {
+                pcm.extend(chunk);
+                Ok(())
+            })
+            .unwrap(),
             RATE
         );
         assert_eq!(ds.cuts[0].samples().unwrap(), pcm[8000..12000]);

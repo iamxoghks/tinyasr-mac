@@ -1,6 +1,9 @@
 //! A conservative *proposal*. A temporal intersection is not permission to
 //! replace a sentence. Uncertain cases stay in the review file only.
-use super::{Span, cut_id, turns::comparison};
+use super::{
+    Span, cut_id,
+    turns::{Evidence, Hearing, Reader, comparison},
+};
 use crate::data::{MAX_SECONDS, RATE, normalized};
 use serde::Serialize;
 
@@ -60,10 +63,17 @@ fn repeats(left: &str, right: &str, min: usize) -> bool {
 // Match the end of one hypothesis and the start of the next in the
 // independent decode. Trust only unambiguous anchors, keeping spaces in
 // the intervening text. Never copy the matched words into the new cut.
-fn bridge(left: &str, right: &str, text: &str, norm: &str) -> Option<(String, usize, usize)> {
+fn bridge(
+    left: &str,
+    right: &str,
+    text: &str,
+    norm: &str,
+    contextual: bool,
+) -> Option<(String, usize, usize)> {
+    let minimum = if contextual { 4 } else { 6 };
     let anchor = |word: &str, suffix: bool| {
         let chars = word.chars().collect::<Vec<_>>();
-        (6..=chars.len()).rev().find_map(|n| {
+        (minimum..=chars.len()).rev().find_map(|n| {
             let part = if suffix {
                 &chars[chars.len() - n..]
             } else {
@@ -71,13 +81,18 @@ fn bridge(left: &str, right: &str, text: &str, norm: &str) -> Option<(String, us
             };
             let part = part.iter().collect::<String>();
             let pos = norm.find(&part)?;
-            (norm.rfind(&part) == Some(pos)).then_some(if suffix { pos + part.len() } else { pos })
+            (norm.rfind(&part) == Some(pos))
+                .then_some((if suffix { pos + part.len() } else { pos }, n))
         })
     };
-    let a = anchor(left, true)?;
-    let b = anchor(right, false)?;
+    let (a, l) = anchor(left, true)?;
+    let (b, r) = anchor(right, false)?;
+    if l + r < 12 {
+        return None;
+    }
     let added = norm.get(a..b)?;
-    if added.chars().count() < 2 || left.ends_with(added) || right.starts_with(added) {
+    let required = if contextual { 1 } else { 2 };
+    if added.chars().count() < required || left.ends_with(added) || right.starts_with(added) {
         return None;
     }
     let first = norm[..a].chars().count();
@@ -88,7 +103,17 @@ fn bridge(left: &str, right: &str, text: &str, norm: &str) -> Option<(String, us
         .collect::<Vec<_>>();
     let (i, _) = *offsets.get(first)?;
     let (j, c) = *offsets.get(last)?;
-    let proposed = text.get(i..j + c.len_utf8())?;
+    let end = j + c.len_utf8();
+    let proposed = text.get(i..end)?;
+    if contextual
+        && (!(text[..i].ends_with(char::is_whitespace)
+            && text[end..].starts_with(char::is_whitespace))
+            || added.chars().count() > 8
+            || !added.chars().all(|c| ('가'..='힣').contains(&c))
+            || comparison(proposed) != added)
+    {
+        return None;
+    }
     (normalized(proposed) == added).then(|| (proposed.to_owned(), first, last))
 }
 
@@ -186,6 +211,257 @@ impl<'a> Recovery<'a> {
         }
     }
 
+    // Only fill space still free after the initial pass. Never trim a
+    // neighbor to make room for a single syllable.
+    pub fn syllable(
+        &self,
+        window: (usize, usize),
+        core: (usize, usize),
+        label: char,
+    ) -> Option<Plan> {
+        let (a, b) = core;
+        if a >= b || a < window.0 || b > window.1 {
+            return None;
+        }
+        let mut start = window.0.max(a.saturating_sub(RATE / 4));
+        let mut end = window.1.min(b + RATE / 4);
+        let next = self.edited.partition_point(|c| c.end <= a);
+        let text = label.to_string();
+        let repeated = |word: Option<&str>| word.is_some_and(|t| comparison(t) == text);
+        if let Some(left) = next.checked_sub(1).map(|i| &self.edited[i]) {
+            if a - left.end <= RATE / 2 && repeated(left.text.split_whitespace().next_back()) {
+                return None;
+            }
+            start = start.max(left.end);
+        }
+        if let Some(right) = self.edited.get(next) {
+            if right.start < b
+                || (right.start - b <= RATE / 2 && repeated(right.text.split_whitespace().next()))
+            {
+                return None;
+            }
+            end = end.min(right.start);
+        }
+        if start > a
+            || end < b
+            || end - start < RATE / 4
+            || self.inserted.iter().any(|(_, c)| {
+                (start < c.end && c.start < end)
+                    || (c.start.saturating_sub(b).max(a.saturating_sub(c.end)) <= RATE / 2
+                        && comparison(&c.text) == text)
+            })
+        {
+            return None;
+        }
+        Some(Plan::Insert(Span {
+            start,
+            end,
+            text,
+            retry: false,
+        }))
+    }
+
+    // A short cut may not be a unique anchor by itself. Consult at most one
+    // additional cut per side, but keep both edits inside the immediate gap
+    // and its original word padding. Run only after the initial repairs.
+    pub fn contextual(&self, range: std::ops::Range<usize>, main: &Hearing) -> Option<Plan> {
+        let text = &main.text;
+        let norm = normalized(text);
+        if range.len() < 2 || text.len() > 4096 || main.times.len() != norm.chars().count() {
+            return None;
+        }
+        let clips = self.original;
+        let local = clips[range.clone()]
+            .iter()
+            .map(|s| normalized(&s.text))
+            .collect::<Vec<_>>();
+        let candidates = (1..local.len()).filter_map(|n| {
+            let k = range.start + n - 1;
+            let gap = clips[k + 1].start.saturating_sub(clips[k].end);
+            if !(RATE / 4..=2 * RATE).contains(&gap) || self.touched[k] || self.touched[k + 1] {
+                return None;
+            }
+            let left = local[n.saturating_sub(2)..n].concat();
+            let right = local[n..(n + 2).min(local.len())].concat();
+            let parts = bridge(&left, &right, text, &norm, true)?;
+            self.fit_bridge(k, parts, &main.times, true)
+        });
+        // A brief hesitation must not hide a complete missing phrase.
+        // Keep at most one proposal per window. Ambiguous ties stay pending.
+        let mut best = None;
+        let mut single = true;
+        let mut ambiguous = false;
+        for candidate in candidates {
+            let short = normalized(&candidate.3).chars().count() == 1;
+            if best.is_none() || (single && !short) {
+                best = Some(candidate);
+                single = short;
+                ambiguous = false;
+            } else if single == short {
+                ambiguous = true;
+            }
+        }
+        if ambiguous {
+            return None;
+        }
+        let (left, start, end, text) = best?;
+        Some(Plan::Bridge {
+            left,
+            span: Span {
+                start,
+                end,
+                text,
+                retry: false,
+            },
+        })
+    }
+
+    pub fn anchored(
+        &self,
+        reader: &Reader<'_>,
+        range: std::ops::Range<usize>,
+        window: (usize, usize),
+        main: &Hearing,
+    ) -> anyhow::Result<Option<(Plan, Evidence)>> {
+        let Some(Plan::Bridge {
+            left,
+            span: mut target,
+        }) = self.contextual(range.clone(), main)
+        else {
+            return Ok(None);
+        };
+        let gap = (self.original[left].end, self.original[left + 1].start);
+        if target.start < window.0
+            || target.end > window.1
+            || self
+                .inserted
+                .iter()
+                .any(|(_, c)| c.start < target.end && target.start < c.end)
+        {
+            return Ok(None);
+        }
+        let expected = comparison(&target.text);
+        // A complete phrase can survive on its own even when a long decode
+        // loses one of the anchors. Single syllables always need both.
+        if expected.chars().count() >= 2 {
+            let plan = Plan::Bridge {
+                left,
+                span: target.clone(),
+            };
+            let (checked, mut evidence) = reader.confirm(plan, window, false, main)?;
+            if checked.target().is_some() {
+                evidence.source = "local_bridge";
+                return Ok(Some((checked, evidence)));
+            }
+        }
+        let readings = reader.anchored(gap, window)?;
+        let mut ends = vec![target.end];
+        for hearing in &readings {
+            if let Some(Plan::Bridge { left: k, span }) = self.contextual(range.clone(), hearing)
+                && k == left
+                && comparison(&span.text) == expected
+            {
+                ends.push(span.end);
+            }
+        }
+        let matches = ends.len() - 1;
+        let evidence = Evidence {
+            source: "context_bridge",
+            checks: readings.len(),
+            matches,
+            status: if matches >= 2 {
+                "supported"
+            } else {
+                "unstable"
+            },
+        };
+        let plan = if matches >= 2 {
+            // One late decode must not move the next cut by itself. Only
+            // extend when a majority agrees the tail needs more room.
+            ends.sort_unstable();
+            let end = ends[(ends.len() - 1) / 2];
+            if end > target.end
+                && end <= window.1
+                && !self
+                    .inserted
+                    .iter()
+                    .any(|(_, c)| target.start < c.end && c.start < end)
+            {
+                target.end = end;
+            }
+            Plan::Bridge { left, span: target }
+        } else {
+            Plan::Inspect
+        };
+        Ok(Some((plan, evidence)))
+    }
+
+    fn fit_bridge(
+        &self,
+        k: usize,
+        (phrase, first, last): (String, usize, usize),
+        times: &[(usize, usize)],
+        contextual: bool,
+    ) -> Option<(usize, usize, usize, String)> {
+        let clips = self.original;
+        let (start, end) = (clips[k].end, clips[k + 1].start);
+        let gap = end.checked_sub(start)?;
+        if gap < RATE / 4 {
+            return None;
+        }
+        // The original adjacent cuts include padding. A missing word may
+        // cross into that padding. Move a boundary only when the text
+        // anchors touch distinct, correctly ordered words.
+        let (mut lo, mut hi) = (start, end);
+        if first > 0 && last + 1 < times.len() {
+            let (prev, from, to, next) = (
+                times[first - 1].1,
+                times[first].0,
+                times[last].1,
+                times[last + 1].0,
+            );
+            let ordered = prev <= from && from < to && to <= next && from < end && to > start;
+            if contextual
+                && (!ordered
+                    || gap > 2 * RATE
+                    || from + RATE / 4 < start
+                    || to > end + RATE / 4
+                    || !(start..end).contains(&(from + (to - from) / 2))
+                    || !times[first..=last]
+                        .iter()
+                        .all(|&(a, b)| from <= a && a < b && b <= to)
+                    || !times[first..=last].windows(2).all(|p| p[0].0 <= p[1].0))
+            {
+                return None;
+            }
+            if contextual {
+                // The decoder can report a syllable with a single 40 ms
+                // timestamp. Allow a 160 ms tail and a 250 ms minimum
+                // listening span. Reserve 80 ms before the next word when
+                // adding padding and never borrow beyond the original pad.
+                lo = lo.min(from);
+                let tail = (to + RATE * 4 / 25)
+                    .max(from + RATE / 4)
+                    .min(next.saturating_sub(RATE * 2 / 25))
+                    .min(end + RATE / 4)
+                    .min(clips[k + 1].end.saturating_sub(RATE / 4));
+                hi = hi.max(to).max(tail);
+            } else if ordered {
+                lo = lo.min(prev + (from - prev) / 2);
+                hi = hi.max(to + (next - to) / 2);
+            }
+        } else if contextual {
+            return None;
+        }
+        if lo < clips[k].start + RATE / 4
+            || hi + RATE / 4 > clips[k + 1].end
+            || hi - lo > MAX_SECONDS * RATE
+        {
+            return None;
+        }
+        (normalized(&phrase).chars().count() * RATE <= 12 * gap).then_some((k, lo, hi, phrase))
+    }
+
     // Called once per disjoint VAD window, in increasing time order. Only
     // extend a unique complete prefix/suffix, or fill a wholly empty window.
     pub fn plan(
@@ -221,35 +497,11 @@ impl<'a> Recovery<'a> {
         }
         let mut gaps = local.windows(2).enumerate().filter_map(|(j, pair)| {
             let k = range.start + j;
-            let (start, end) = (clips[k].end, clips[k + 1].start);
-            let gap = end.checked_sub(start)?;
-            if gap < RATE / 4 {
+            if clips[k + 1].start.saturating_sub(clips[k].end) < RATE / 4 {
                 return None;
             }
-            let (phrase, first, last) = bridge(&pair[0], &pair[1], text, &norm)?;
-            // The original adjacent cuts include padding. A missing word may
-            // cross into that padding. Redistribute it at word midpoints only
-            // if both text anchors touch distinct, correctly ordered words.
-            let (mut lo, mut hi) = (start, end);
-            if times.len() == n && first > 0 && last + 1 < n {
-                let (prev, from, to, next) = (
-                    times[first - 1].1,
-                    times[first].0,
-                    times[last].1,
-                    times[last + 1].0,
-                );
-                if prev <= from && from < to && to <= next && from < end && to > start {
-                    lo = lo.min(prev + (from - prev) / 2);
-                    hi = hi.max(to + (next - to) / 2);
-                }
-            }
-            if lo < clips[k].start + RATE / 4
-                || hi + RATE / 4 > clips[k + 1].end
-                || hi - lo > MAX_SECONDS * RATE
-            {
-                return None;
-            }
-            (normalized(&phrase).chars().count() * RATE <= 12 * gap).then_some((k, lo, hi, phrase))
+            let parts = bridge(&pair[0], &pair[1], text, &norm, false)?;
+            self.fit_bridge(k, parts, if times.len() == n { times } else { &[] }, false)
         });
         if let Some((k, start, end, phrase)) = gaps.next() {
             if gaps.next().is_some() {
@@ -534,7 +786,8 @@ mod tests {
                 "하늘이파랗다",
                 "시작하겠습니다",
                 "",
-                "하늘이파랗다하늘이파랗다가을시작하겠습니다"
+                "하늘이파랗다하늘이파랗다가을시작하겠습니다",
+                false
             )
             .is_none()
         );
@@ -712,5 +965,179 @@ mod tests {
         ] {
             assert!(matches!(propose(text, mode), Plan::Inspect));
         }
+    }
+
+    #[test]
+    fn contextual_bridge_uses_two_neighbors_without_stealing_a_boundary() {
+        let clips = [
+            cut(0, 2, "수요일에는", false),
+            cut(2, 4, "비가", false),
+            cut(5, 7, "오다가", false),
+            cut(7, 10, "그쳤습니다", false),
+        ];
+        let mut r = Recovery::new(&clips, "test");
+        let mut hearing = Hearing {
+            text: "수요일에는 비가 잠시 오다가 그쳤습니다".into(),
+            times: [
+                vec![(0, 4 * RATE); 7],
+                vec![(4 * RATE, 5 * RATE); 2],
+                vec![(5 * RATE, 9 * RATE); 8],
+            ]
+            .concat(),
+        };
+        assert!(r.contextual(1..3, &hearing).is_none());
+        assert!(matches!(
+            r.plan(0, 10 * RATE, &hearing.text, 0..4, &hearing.times, true),
+            Plan::Inspect
+        ));
+        let plan = r.contextual(0..4, &hearing).unwrap();
+        assert_eq!(plan.target().unwrap().text, "잠시");
+        assert_eq!(r.changes, 0);
+        // A wide pause must not move the left edge by half a second.
+        hearing.times[6].1 = 3 * RATE;
+        let second = r.contextual(0..4, &hearing).unwrap();
+        assert_eq!(second.target().unwrap().start, 4 * RATE);
+        hearing.times[6].1 = 4 * RATE;
+        hearing.times[7] = (2 * RATE, 3 * RATE);
+        assert!(r.contextual(0..4, &hearing).is_none());
+        hearing.times[7] = (4 * RATE, 5 * RATE);
+        r.touched[1] = true;
+        assert!(r.contextual(0..4, &hearing).is_none());
+        r.touched[1] = false;
+        let d = r.apply(plan);
+        assert!(d.boundary_ids.is_empty());
+        let rows = r.rows().unwrap();
+        assert_eq!(rows[2].0, "test-insert-00001");
+        assert_eq!(rows[1].1.end, rows[2].1.start);
+        assert_eq!(rows[2].1.end, rows[3].1.start);
+    }
+
+    #[test]
+    fn only_contextual_matching_allows_a_single_word_in_a_timed_gap() {
+        let clips = [
+            cut(0, 2, "잠깐만 기다려요.", false),
+            cut(3, 5, "준비가 되었어요.", false),
+        ];
+        let r = Recovery::new(&clips, "test");
+        let mut hearing = Hearing {
+            text: "잠깐만 기다려요 곧 준비가 되었어요".into(),
+            times: [
+                vec![(0, 2 * RATE); 7],
+                vec![(2 * RATE, 3 * RATE); 1],
+                vec![(3 * RATE, 5 * RATE); 7],
+            ]
+            .concat(),
+        };
+        assert!(matches!(
+            r.plan(0, 5 * RATE, &hearing.text, 0..2, &hearing.times, true),
+            Plan::Inspect
+        ));
+        assert_eq!(
+            r.contextual(0..2, &hearing).unwrap().target().unwrap().text,
+            "곧"
+        );
+        hearing.times[7] = (2 * RATE - RATE / 4, 2 * RATE + RATE / 8);
+        hearing.times[6].1 = hearing.times[7].0;
+        assert!(r.contextual(0..2, &hearing).is_none());
+        hearing.times.pop();
+        assert!(r.contextual(0..2, &hearing).is_none());
+    }
+
+    #[test]
+    fn contextual_padding_protects_the_next_word_and_cannot_consume_a_short_cut() {
+        let clips = [cut(0, 1, "앞 문장", false), cut(2, 4, "뒷 문장", false)];
+        let r = Recovery::new(&clips, "t");
+        let end = 2 * RATE;
+        let fit = |after| {
+            let times = [(0, RATE), (end - RATE / 25, end), (after, 4 * RATE)];
+            r.fit_bridge(0, ("밤".into(), 1, 1), &times, true)
+                .unwrap()
+                .2
+        };
+        assert_eq!(fit(end + RATE / 25), end);
+        assert_eq!(fit(end + RATE / 5), end + 3 * RATE / 25);
+        assert_eq!(fit(end + RATE), end + RATE / 4 - RATE / 25);
+        let mut short = clips;
+        short[1].end = end + RATE / 4;
+        let r = Recovery::new(&short, "t");
+        let times = [
+            (0, RATE),
+            (end - RATE / 25, end),
+            (end + RATE / 5, end + RATE / 4),
+        ];
+        assert_eq!(
+            r.fit_bridge(0, ("밤".into(), 1, 1), &times, true)
+                .unwrap()
+                .2,
+            end
+        );
+    }
+
+    #[test]
+    fn a_second_phrase_is_ambiguous_but_a_hesitation_cannot_hide_a_phrase() {
+        let clips = [
+            cut(0, 2, "오늘 날씨 어때요", false),
+            cut(3, 5, "비가 내립니다", false),
+            cut(6, 8, "우산 가져갈게요", false),
+        ];
+        let r = Recovery::new(&clips, "t");
+        let heard = |q: &str| Hearing {
+            text: format!("오늘 날씨 어때요 지금 비가 내립니다 {q} 우산 가져갈게요"),
+            times: [
+                vec![(0, 2 * RATE); 7],
+                vec![(2 * RATE, 3 * RATE); 2],
+                vec![(3 * RATE, 5 * RATE); 6],
+                vec![(5 * RATE, 6 * RATE); q.chars().count()],
+                vec![(6 * RATE, 8 * RATE); 7],
+            ]
+            .concat(),
+        };
+        assert!(r.contextual(0..3, &heard("그래요")).is_none());
+        let p = r.contextual(0..3, &heard("그")).unwrap();
+        assert_eq!(p.target().unwrap().text, "지금");
+    }
+
+    #[test]
+    fn context_requires_whole_plain_words_and_two_distinct_anchors() {
+        for middle in [
+            "단어중간",
+            " 3.5 ",
+            " +백 ",
+            " 하나둘셋넷다섯여섯아홉 ",
+            " 같은표현 ",
+        ] {
+            let txt = format!("같은표현{middle}반대편문장입니다");
+            assert!(
+                bridge(
+                    "같은표현",
+                    "반대편문장입니다",
+                    &txt,
+                    &normalized(&txt),
+                    true
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn single_character_cannot_use_an_occupied_or_repeated_interval() {
+        let clips = [cut(0, 2, "준비 끝.", false), cut(3, 6, "곧 끝나요", false)];
+        let mut r = Recovery::new(&clips, "g");
+        let q = RATE / 4;
+        let window = (7 * q, 13 * q);
+        let core = (9 * q, 11 * q);
+        assert!(r.syllable(window, core, '끝').is_none());
+        assert!(r.syllable(window, core, '곧').is_none());
+        assert!(r.syllable(window, (7 * q, 9 * q), '봄').is_none());
+        assert!(r.syllable(window, (11 * q, 13 * q), '봄').is_none());
+        let plan = r.syllable(window, core, '봄').unwrap();
+        let decision = r.apply(plan);
+        assert_eq!(decision.action, "insert");
+        assert!(r.syllable(window, core, '별').is_none());
+        let rows = r.rows().unwrap();
+        assert_eq!(rows[0].1.end, 2 * RATE);
+        assert_eq!(rows[1].1.text, "봄");
+        assert_eq!(rows[2].1.start, 3 * RATE);
     }
 }

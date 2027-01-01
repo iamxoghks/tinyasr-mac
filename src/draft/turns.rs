@@ -119,11 +119,40 @@ impl Reader<'_> {
     }
 
     fn witnesses(&self, focus: (usize, usize), original: (usize, usize)) -> Result<Vec<Hearing>> {
-        let mut out = Vec::with_capacity(3);
-        for window in contexts(focus, original, self.total) {
-            out.push(self.read(window, focus)?);
-        }
-        Ok(out)
+        self.readings(contexts(focus, original, self.total), Some(focus))
+    }
+
+    // For a word between two known cuts, look for both anchors again.
+    // Cropping to the target alone would discard the evidence we need.
+    pub fn anchored(&self, gap: (usize, usize), original: (usize, usize)) -> Result<Vec<Hearing>> {
+        self.readings(
+            padded(gap, original, self.total, [2 * RATE, 3 * RATE, 4 * RATE]),
+            None,
+        )
+    }
+
+    // Each set is nested. Read the largest span once, still starting a
+    // separate recognition stream at the beginning of every slice.
+    fn readings(
+        &self,
+        windows: Vec<(usize, usize)>,
+        focus: Option<(usize, usize)>,
+    ) -> Result<Vec<Hearing>> {
+        let Some(&(a, b)) = windows.last() else {
+            return Ok(Vec::new());
+        };
+        let pcm = data::read_window(self.audio, a.try_into()?, Some(b - a))?;
+        windows
+            .into_iter()
+            .map(|window| {
+                let samples = &pcm[window.0 - a..window.1 - a];
+                Ok(Hearing::collect(
+                    self.decoder.words(samples)?,
+                    window,
+                    focus.unwrap_or(window),
+                ))
+            })
+            .collect()
     }
 
     pub fn confirm(
@@ -171,8 +200,17 @@ impl Reader<'_> {
 }
 
 fn contexts(focus: (usize, usize), original: (usize, usize), total: usize) -> Vec<(usize, usize)> {
+    padded(focus, original, total, [RATE / 5, RATE / 2, RATE])
+}
+
+fn padded(
+    focus: (usize, usize),
+    original: (usize, usize),
+    total: usize,
+    pads: [usize; 3],
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    for pad in [RATE / 5, RATE / 2, RATE] {
+    for pad in pads {
         let w = (focus.0.saturating_sub(pad), (focus.1 + pad).min(total));
         if w != original && w.1 - w.0 <= data::MAX_SECONDS * RATE && !out.contains(&w) {
             out.push(w);
@@ -250,5 +288,12 @@ mod tests {
         let sizes = w.iter().map(|(a, b)| b - a).collect::<Vec<_>>();
         assert_eq!(sizes, [22400, 32000, 48000]);
         assert!(contexts((0, 15 * RATE), (0, 15 * RATE), 16 * RATE).is_empty());
+        let wide = padded(
+            (RATE, 2 * RATE),
+            (0, 4 * RATE),
+            5 * RATE,
+            [2 * RATE, 3 * RATE, 4 * RATE],
+        );
+        assert_eq!(wide, [(0, 5 * RATE)]);
     }
 }

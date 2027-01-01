@@ -17,7 +17,8 @@ pub enum Init {
     Reserved,
 }
 
-fn components(ch: char) -> [u32; 3] {
+/// Onset, vowel and coda indices for a precomposed Hangul syllable.
+pub(crate) fn components(ch: char) -> [u32; 3] {
     let syllable = ch as u32 - '가' as u32;
     [syllable / (21 * 28), syllable / 28 % 21, syllable % 28]
 }

@@ -14,6 +14,7 @@ use tinyasr::Word;
 mod outputs;
 mod pauses;
 mod recovery;
+mod syllable;
 mod turns;
 
 #[derive(Args)]
@@ -39,6 +40,9 @@ pub struct Options {
     /// Review short turns and verify proposals with varying audio context
     #[arg(long, requires = "pause_review")]
     conversation: bool,
+    /// Also try to restore brief hesitations and isolated Korean syllables
+    #[arg(long, requires = "conversation")]
+    verbatim: bool,
     /// Write separate suggestions for uncovered speech, without changing the draft
     #[arg(long, value_name = "JSONL")]
     pause_review: Option<PathBuf>,
@@ -208,6 +212,38 @@ fn cut_id(group: &str, i: usize, clip: &Span) -> String {
     format!("{group}{mark}-{:05}", i + 1)
 }
 
+// With review enabled the independent VAD scan can precede the decoder
+// by one block. Move each allocation once and join before retrying gaps.
+fn first_pass(
+    audio: &Path,
+    review: Option<&mut pauses::Scan>,
+    mut decode: impl FnMut(&[f32]),
+) -> Result<usize> {
+    let Some(scan) = review else {
+        return data::stream_wav(audio, |pcm| {
+            decode(&pcm);
+            Ok(())
+        });
+    };
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+            data::stream_wav(audio, |pcm| {
+                scan.push(&pcm);
+                sender
+                    .send(pcm)
+                    .map_err(|_| anyhow::anyhow!("decoder stopped"))
+            })
+        })?;
+        for pcm in receiver {
+            decode(&pcm);
+        }
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("speech scan failed"))?
+    })
+}
+
 pub fn draft(opt: &Options) -> Result<()> {
     let group = data::trim_nfc(&opt.group);
     ensure!(!group.is_empty(), "empty group");
@@ -236,12 +272,12 @@ pub fn draft(opt: &Options) -> Result<()> {
         beam: opt.beam.into(),
     };
     let mut tx = decoder.stream()?;
-    let mut review = sidecar.as_ref().map(|_| pauses::Scan::new()).transpose()?;
+    let mut review = sidecar
+        .as_ref()
+        .map(|_| pauses::Scan::new(opt.verbatim))
+        .transpose()?;
     let mut words = Vec::new();
-    let total = data::stream_wav(&audio, |pcm| {
-        if let Some(scan) = &mut review {
-            scan.push(pcm);
-        }
+    let total = first_pass(&audio, review.as_mut(), |pcm| {
         tx.push(pcm);
         words.extend(tx.by_ref().flatten());
     })?;
@@ -252,19 +288,19 @@ pub fn draft(opt: &Options) -> Result<()> {
     } else {
         segments(&words, total)?
     };
+    let mode = if opt.verbatim {
+        pauses::Mode::Verbatim
+    } else if opt.conversation {
+        pauses::Mode::Conversation
+    } else {
+        pauses::Mode::Gaps
+    };
     let windows = review
-        .map(|s| s.windows(&clips, total, opt.conversation))
+        .map(|s| s.windows(&clips, total, mode))
         .unwrap_or_default();
     retry_gaps(&audio, &decoder, &mut clips, total)?;
-    let (suggestions, recovery) = pauses::alternatives(
-        &windows,
-        &audio,
-        &decoder,
-        &clips,
-        &group,
-        total,
-        opt.conversation,
-    )?;
+    let (suggestions, recovery) =
+        pauses::alternatives(&windows, &audio, &decoder, &clips, &group, total, mode)?;
     assets::verify(&audio, &digest)?;
     let manifest = |path: &Path, rows: Vec<(String, &Span)>| -> Result<Vec<u8>> {
         let parent = path.parent().context("missing output parent")?;

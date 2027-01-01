@@ -246,6 +246,11 @@ fn conversation_requires_review_and_a_bounded_beam_before_audio_is_opened() -> R
     ];
     for (extra, error) in [
         (vec!["--conversation"], "--pause-review"),
+        (
+            vec!["--verbatim", "--pause-review", "review.jsonl"],
+            "--conversation",
+        ),
+        (vec!["--verbatim", "--conversation"], "--pause-review"),
         (vec!["--beam", "1"], "--beam"),
         (vec!["--beam", "9"], "--beam"),
     ] {

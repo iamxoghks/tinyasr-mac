@@ -93,8 +93,12 @@ def pattern(cue):
     return re.compile(r"(?<!\w)" + term + r"(?!\w)")
 
 
-def hits(cues, rows):
-    # Never spend the same occurrence twice within an annotation category.
+def matches(cues, rows, *, shared=False):
+    """Yield each cue in time order, cut overlap, and word-bounded match.
+
+    Share one cursor for disjoint timelines. Excerpt probes may annotate
+    several aspects of a single utterance and use one cursor per category.
+    """
     # Offsets are global, even when two probes intersect different sets of cuts.
     data = []
     strings = []
@@ -105,23 +109,32 @@ def hits(cues, rows):
         strings.append(part)
         offset += len(part) + 1
     text = " ".join(strings)
-    totals, found, cursor = Counter(), Counter(), Counter()
+    cursor = Counter()
     first = 0
     for cue in sorted(cues, key=lambda c: c["start"]):
         kind, t = cue["kind"], cue["start"]
-        totals[kind] += 1
+        key = None if shared else kind
         while first < len(data) and data[first][1] <= t:
             first += 1
         last = first
         while last < len(data) and data[last][0] < t + cue["duration"]:
             last += 1
         if first == last:
+            yield cue, False, False
             continue
-        pos = max(data[first][2], cursor[kind])
+        pos = max(data[first][2], cursor[key])
         match = pattern(cue).search(text, pos, data[last - 1][3])
         if match:
-            found[kind] += 1
-            cursor[kind] = match.end()
+            cursor[key] = match.end()
+        yield cue, True, bool(match)
+
+
+def hits(cues, rows):
+    totals, found = Counter(), Counter()
+    for cue, _, matched in matches(cues, rows):
+        kind = cue["kind"]
+        totals[kind] += 1
+        found[kind] += int(matched)
     return {
         k: {
             "hits": found[k],
